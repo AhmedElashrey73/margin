@@ -2,7 +2,7 @@ import * as E from './engine.js';
 
 const KEY = 'margin.state';
 const PREV = 'margin.prev';
-const VERSION = '1.4.3';
+const VERSION = '1.5.0';
 
 let S = null;               // app state
 let bootError = null;       // { kind, raw }
@@ -275,6 +275,15 @@ function actionCards(t, started) {
     queue.push(card(until < 0 ? 'red' : '', when, `${task.title} · ${money(task.amount)} EGP`,
       task.from === 'savings' ? `Pay this from your savings (${money(E.savingsBalance(S))} EGP).` : 'Pay this from this cycle’s money.',
       [h('button', { class: 'btn ink', text: 'Mark as paid', onclick: () => payTask(task) })]));
+  }
+  if (started && S.meta.paidAsk !== t) {
+    const c = E.cycleInfo(S, t);
+    if (c.daysLeft <= 5) {
+      queue.push(card('', 'Payday', 'Got paid already?', `Your new month starts ${c.daysLeft === 1 ? 'tomorrow' : `on ${E.shortDate(c.nextPayday)}`}. If your salary came early, start it from the day it landed.`, [
+        h('button', { class: 'btn ink', text: 'I got paid', onclick: openPaidOn }),
+        h('button', { class: 'btn quiet', text: 'Not yet', onclick: () => commit(() => { S.meta.paidAsk = t; }, null) }),
+      ]));
+    }
   }
   if (started) {
     const c = E.cycleInfo(S, t);
@@ -840,6 +849,48 @@ function amountSheet({ title, label, initial, hint, confirm = 'Save', allowZero 
     setTimeout(() => input.focus(), 260);
   });
 }
+/* ---------------- when I got paid ---------------- */
+// Shown once the plan has started, or in the days just before its first payday.
+function canSetPaidOn(t) {
+  if (!S.plan) return false;
+  if (E.planStarted(S, t)) return true;
+  return E.daysBetween(t, E.cycleStart(S, S.plan.startKey)) <= E.PAID_WINDOW;
+}
+function openPaidOn() {
+  const t = today();
+  const st = { date: t };
+  openSheet('When did you get paid?', (body, api) => {
+    const res = E.paidOn(S, st.date);
+    put(body, h('p', { class: 'lede', text: `Your month starts the day your salary lands. Usually that’s the ${ordinal(S.plan.payday)}.` }));
+    const pick = h('input', { type: 'date', value: st.date, max: t, min: E.addDays(t, -45), 'aria-label': 'Pick a date' });
+    Object.assign(pick.style, { position: 'absolute', inset: '0', opacity: '0', width: '100%', height: '100%' });
+    pick.addEventListener('change', () => { if (E.isValidISO(pick.value) && pick.value <= t) { st.date = pick.value; api.refresh(); } });
+    const d = (iso, label) => h('button', { class: 'opt' + (st.date === iso ? ' on' : ''), onclick: () => { st.date = iso; api.refresh(); } }, label);
+    const older = st.date < E.addDays(t, -1);
+    put(body, h('div', { class: 'daypick', style: { marginTop: '16px' } }, d(t, 'Today'), d(E.addDays(t, -1), 'Yesterday'),
+      h('label', { class: 'opt' + (older ? ' on' : ''), style: { position: 'relative' } }, older ? E.shortDate(st.date) : 'Pick a date', pick)));
+    if (res.ok) {
+      const days = E.daysBetween(res.start, res.end) + 1;
+      put(body, h('div', { class: 'found' },
+        h('div', { class: 'r' }, h('span', { text: 'New month' }), h('span', { class: 'v num', text: `${E.shortDate(res.start)} – ${E.shortDate(res.end)}` })),
+        h('div', { class: 'r' }, h('span', { text: 'Length' }), h('span', { class: 'v num', text: `${days} days` }))),
+        h('p', { class: 'why', style: { marginTop: '10px' }, text: res.changed ? `Spending from ${E.shortDate(res.start)} on counts in the new month, and the daily share starts fresh. Bills you already marked as paid stay paid.` : 'That’s already when this month started.' }));
+    } else {
+      const msg = res.reason === 'far' ? `That’s more than ${E.PAID_WINDOW} days from your usual payday. If your payday has changed for good, change it in Edit plan.`
+        : res.reason === 'before-plan' ? 'Your plan hadn’t started yet on that day.'
+        : 'That day would squeeze out a whole month. Pick a day closer to your usual payday.';
+      put(body, h('p', { class: 'warnline', style: { marginTop: '14px', textAlign: 'left' }, text: msg }));
+      if (res.reason === 'far') put(body, h('button', { class: 'btn line wide', style: { marginTop: '8px' }, text: 'Edit plan', onclick: () => { api.close(); openEditor(); } }));
+    }
+    if (res.ok && res.changed) {
+      put(body, h('button', { class: 'btn ink wide', style: { marginTop: '18px' }, text: res.isUsual ? 'Back to my usual payday' : `Start my month on ${E.shortDate(res.start)}`, onclick: () => {
+        api.close();
+        commit(() => { E.applyPaidOn(S, res); }, res.isUsual ? 'Back to your usual payday.' : `Your month now starts ${E.shortDate(res.start)}.`);
+      } }));
+    }
+  });
+}
+
 function confirmSheet(title, text, yes, onYes, { danger = false } = {}) {
   openSheet(title, (body, api) => {
     put(body, h('p', { class: 'lede', text }),
@@ -1129,10 +1180,10 @@ function openMenu() {
     const item = (label, sub, fn, cls = '') => h('button', { class: 'row ' + cls, onclick: () => { api.close(); fn(); } }, h('div', { class: 'main' }, h('div', { class: 'name', text: label }), sub ? h('div', { class: 'meta', text: sub }) : null));
     const group = (title, items) => { const its = items.filter(Boolean); return its.length ? [h('h2', { class: 'sec', text: title }), h('div', { class: 'list' }, its)] : []; };
     const plan = [item('Edit plan', 'Income, bills, buckets, debts', openEditor)];
-    if (E.planStarted(S, t)) {
-      const c = E.cycleInfo(S, t);
-      if (c.daysLeft <= 7 && c.dayIndex > 1) plan.push(item('Salary came early', `Start the next pay cycle today instead of ${E.shortDate(c.nextPayday)}`, () => confirmSheet('Start the next cycle today?', `Your new pay cycle will start today, ${E.shortDate(t)}. Bills and the daily share reset for the new cycle.`, 'Start new cycle', () => commit(() => { S.cycleStarts[E.nextKey(c.key)] = t; }, 'New cycle started.'))));
-      if (S.cycleStarts[c.key]) plan.push(item('Undo early payday', `This cycle started on ${E.shortDate(c.start)}`, () => commit(() => { delete S.cycleStarts[c.key]; }, 'Payday moved back.')));
+    if (canSetPaidOn(t)) {
+      const started = E.planStarted(S, t), c = started ? E.cycleInfo(S, t) : null;
+      const moved = started && S.cycleStarts[c.key];
+      plan.push(item('When I got paid', moved ? `This month started ${E.shortDate(c.start)}, when your salary came` : 'Start your month on the day your salary came', openPaidOn));
     }
     plan.push(item('Playful reactions', S.meta.reactions ? 'On — tap to turn off' : 'Off — tap to turn on', () => commit(() => { S.meta.reactions = !S.meta.reactions; }, S.meta.reactions ? 'Reactions off.' : 'Reactions on. Yalla.', { undo: false })));
     plan.push(item('Setup tips', 'Evening reminder · Home Screen', openSetupTips));

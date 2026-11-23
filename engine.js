@@ -104,6 +104,31 @@ export function cycleInfo(state, today) {
 
 export const planStarted = (state, today) => cycleKeyFor(state, today) >= state.plan.startKey;
 
+/* "I got paid on <date>": the salary that landed on `date` starts the cycle whose usual
+   payday is nearest to it (early or late). Returns what would change, or why it can't. */
+export const PAID_WINDOW = 10; // days either side of the usual payday
+export function paidOn(state, date) {
+  if (!state.plan || !isValidISO(date)) return { ok: false, reason: 'Pick a valid date.' };
+  const here = cycleKeyFor(state, date);
+  const near = [prevKey(here), here, nextKey(here)]
+    .map((k) => ({ k, gap: Math.abs(daysBetween(paydayDate(k, state.plan.payday), date)) }))
+    .sort((a, b) => a.gap - b.gap)[0];
+  const key = near.k, usual = paydayDate(key, state.plan.payday);
+  if (near.gap > PAID_WINDOW) return { ok: false, key, usual, reason: 'far' };
+  if (key < state.plan.startKey) return { ok: false, key, usual, reason: 'before-plan' };
+  const prevStart = cycleStart(state, prevKey(key)), nextStart = cycleStart(state, nextKey(key));
+  if (date <= prevStart || date >= nextStart) return { ok: false, key, usual, reason: 'overlap' };
+  const start = date;
+  const end = addDays(nextStart, -1);
+  return { ok: true, key, usual, start, end, isUsual: date === usual, changed: cycleStart(state, key) !== date };
+}
+// Apply paidOn's result: store the override, or clear it when it is the usual day.
+export function applyPaidOn(state, res) {
+  if (!res || !res.ok) return false;
+  if (res.isUsual) delete state.cycleStarts[res.key]; else state.cycleStarts[res.key] = res.start;
+  return true;
+}
+
 /* ---------------- plan structure ---------------- */
 export const isActive = (line, key) => (!line.from || key >= line.from) && (!line.until || key <= line.until);
 export const activeLines = (state, key) => state.plan.lines.filter((l) => isActive(l, key));
@@ -552,7 +577,7 @@ export function emptyState() {
     plan: null,
     entries: [], bills: {}, debtPays: [], savingsLog: [],
     checkins: {}, merchants: {}, cycleStarts: {}, warmup: null, sweeps: {},
-    meta: { created: Date.now(), lastBackup: null, setupId: null, reactions: true, fx: { overDay: null, overLevel: 0, lastSeen: null, buckets: {}, nospend: {}, debts: {}, cycles: {} } },
+    meta: { created: Date.now(), lastBackup: null, setupId: null, reactions: true, paidAsk: null, fx: { overDay: null, overLevel: 0, lastSeen: null, buckets: {}, nospend: {}, debts: {}, cycles: {} } },
   };
 }
 
@@ -653,6 +678,7 @@ export function validateState(s) {
   out.meta = {
     created: int(m.created) ?? Date.now(), lastBackup: int(m.lastBackup) ?? null, setupId: str(m.setupId, 40) || null,
     reactions: m.reactions !== false,
+    paidAsk: isValidISO(m.paidAsk) ? m.paidAsk : null, // day she said "not paid yet"
     fx: {
       overDay: isValidISO(fx.overDay) ? fx.overDay : null,
       overLevel: Number.isInteger(fx.overLevel) && fx.overLevel >= 0 && fx.overLevel < 100000 ? fx.overLevel : (isValidISO(fx.overDay) ? 1 : 0),
