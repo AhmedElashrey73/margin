@@ -576,7 +576,7 @@ export function emptyState() {
     v: SCHEMA_VERSION,
     plan: null,
     entries: [], bills: {}, debtPays: [], savingsLog: [],
-    checkins: {}, merchants: {}, cycleStarts: {}, warmup: null, sweeps: {},
+    checkins: {}, merchants: {}, cycleStarts: {}, warmup: null, sweeps: {}, sweepEdits: {},
     meta: { created: Date.now(), lastBackup: null, setupId: null, reactions: true, paidAsk: null, fx: { overDay: null, overLevel: 0, lastSeen: null, buckets: {}, nospend: {}, debts: {}, cycles: {} } },
   };
 }
@@ -672,6 +672,9 @@ export function validateState(s) {
   out.warmup = s.warmup && Number.isInteger(s.warmup.amount) && isValidISO(s.warmup.setOn) ? { amount: s.warmup.amount, setOn: s.warmup.setOn } : null;
   out.sweeps = {};
   if (s.sweeps && typeof s.sweeps === 'object') for (const [k, v] of Object.entries(s.sweeps)) if (isValidKey(k)) out.sweeps[k] = v === 'saved' ? 'saved' : 'dismissed';
+  // what she says was really left at the end of a cycle (piastres), when Margin's count was off
+  out.sweepEdits = {};
+  if (s.sweepEdits && typeof s.sweepEdits === 'object') for (const [k, v] of Object.entries(s.sweepEdits)) if (isValidKey(k) && Number.isInteger(v) && v >= 0 && v <= 1e12) out.sweepEdits[k] = v;
   const m = s.meta || {};
   const fx = m.fx && typeof m.fx === 'object' ? m.fx : {};
   const flags = (o, ok, max) => { const r = {}; if (o && typeof o === 'object') for (const k of Object.keys(o).slice(-max)) if (ok(k)) r[k] = 1; return r; };

@@ -2,7 +2,7 @@ import * as E from './engine.js';
 
 const KEY = 'margin.state';
 const PREV = 'margin.prev';
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 
 let S = null;               // app state
 let bootError = null;       // { kind, raw }
@@ -292,16 +292,23 @@ function actionCards(t, started) {
       const ps = E.cycleStart(S, pk), pe = E.cycleEnd(S, pk);
       const pool = E.budgetFor(S, pk).lifestyle;
       const spent = E.entriesBetween(S, ps, pe).filter((e) => E.isLifestyleEntry(S, e)).reduce((a, e) => a + e.amount, 0) + E.fixedOverage(S, pk, pe);
-      const left = pool - spent;
+      const counted = pool - spent;
+      const edited = S.sweepEdits[pk] != null;
+      const left = edited ? S.sweepEdits[pk] : counted;
+      const change = h('button', { class: 'btn quiet', text: 'Change amount', onclick: () => editLeftover(pk, counted, left) });
+      const dismiss = (label, cls) => h('button', { class: 'btn ' + cls, text: label, onclick: () => commit(() => { S.sweeps[pk] = 'dismissed'; }, null) });
+      const note = edited ? ` You changed this from ${money(Math.max(0, counted))} EGP.` : '';
       if (left > 0) {
         const toDebt = E.totalDebt(S) > 0;
-        queue.push(card('green', 'Last cycle', `You finished with ${money(left)} EGP unspent`, toDebt ? 'Put it toward your debt? It brings the debt-free date closer.' : 'Move it to savings so it doesn’t drift away?', [
+        queue.push(card('green', 'Last cycle', `You finished with ${money(left)} EGP unspent`, (toDebt ? 'Put it toward your debt? It brings the debt-free date closer.' : 'Move it to savings so it doesn’t drift away?') + note, [
           h('button', { class: 'btn green', text: toDebt ? 'Put toward debt' : 'Move to savings', onclick: () => sweep(pk, left, toDebt) }),
-          h('button', { class: 'btn quiet', text: 'Keep it', onclick: () => commit(() => { S.sweeps[pk] = 'dismissed'; }, null) }),
+          dismiss('Keep it', 'quiet'), change,
         ]));
+      } else if (edited) {
+        queue.push(card('', 'Last cycle', 'Nothing left over', 'Fair enough. This cycle is a clean slate.' + note, [dismiss('Got it', 'line'), change]));
       } else if (left < 0) {
         queue.push(card('', 'Last cycle', `${money(-left)} EGP over the flexible budget`, 'That’s okay. This cycle is a clean slate — the daily share keeps you on track.', [
-          h('button', { class: 'btn line', text: 'Got it', onclick: () => commit(() => { S.sweeps[pk] = 'dismissed'; }, null) }),
+          dismiss('Got it', 'line'), change,
         ]));
       }
     }
@@ -487,6 +494,14 @@ function payTask(task) {
 function addSavings(amount, src, note = '') {
   commit(() => { S.savingsLog.push({ id: E.uid(), amount, date: today(), src, note, ts: Date.now() }); }, amount >= 0 ? `${money(amount)} EGP moved to savings.` : `${money(-amount)} EGP taken from savings.`);
 }
+// "It's not 100% accurate": let her say what was really left at the end of last cycle.
+function editLeftover(key, counted, current) {
+  const how = counted >= 0 ? `Margin counted ${money(counted)} EGP from what you logged.` : `Margin counted ${money(-counted)} EGP over budget from what you logged.`;
+  amountSheet({ title: 'Left from last cycle', label: 'How much is really left?', initial: Math.max(0, current), hint: `${how} If your bank says otherwise, use the real number.`, confirm: 'Use this amount', allowZero: true }, (v) => {
+    commit(() => { if (v === Math.max(0, counted) && counted >= 0) delete S.sweepEdits[key]; else S.sweepEdits[key] = v; }, `Left from last cycle: ${money(v)} EGP.`);
+  });
+}
+
 function sweep(key, amount, toDebt) {
   commit(() => {
     if (toDebt) {
