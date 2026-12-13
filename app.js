@@ -2,7 +2,7 @@ import * as E from './engine.js';
 
 const KEY = 'margin.state';
 const PREV = 'margin.prev';
-const VERSION = '1.5.1';
+const VERSION = '2.0.0';
 
 let S = null;               // app state
 let bootError = null;       // { kind, raw }
@@ -162,8 +162,8 @@ function render() {
   if (setupToken && ui.setupStep) { app.append(setupScreen()); return; }
   if (!S.plan) { app.append(welcomeScreen()); return; }
   app.dataset.tab = ui.tab;
-  const screens = { today: todayScreen, plan: planScreen, road: roadScreen, log: logScreen };
-  app.append((screens[ui.tab] || todayScreen)(), tabBar());
+  const screens = { today: () => (E.planStarted(S, today()) ? monthScreen() : todayScreen()), spare: spareScreen, plan: planScreen, road: roadScreen, log: logScreen };
+  app.append((screens[ui.tab] || screens.today)(), tabBar());
   window.scrollTo(0, keepScroll);
   if (pendingToast) { toast(pendingToast); pendingToast = null; }
 }
@@ -171,9 +171,9 @@ function render() {
 function tabBar() {
   const tab = (id, label) => h('button', { class: 'tab' + (ui.tab === id ? ' on' : ''), text: label, 'aria-current': ui.tab === id ? 'page' : null, onclick: () => { if (ui.tab !== id) { ui.tab = id; if (id !== 'log') ui.logFilter = 'all'; render(); window.scrollTo(0, 0); } } });
   return h('nav', { class: 'tabs', 'aria-label': 'Sections' }, h('div', { class: 'in' },
-    tab('today', 'Today'), tab('plan', 'Plan'),
+    tab('today', E.planStarted(S, today()) ? 'Month' : 'Today'), tab('spare', 'Spare'),
     h('button', { class: 'plus', 'aria-label': 'Add spending', onclick: () => openAdd() }, icon.plus()),
-    tab('road', 'Road'), tab('log', 'Log')));
+    tab('log', 'Log'), h('button', { class: 'tab', text: 'More', onclick: openMenu })));
 }
 
 function topline(text) {
@@ -512,6 +512,470 @@ function sweep(key, amount, toDebt) {
   }, toDebt ? `${money(amount)} EGP put toward debt.` : `${money(amount)} EGP moved to savings.`, { celebrate: true });
 }
 
+/* ================= MONTH (2.0) =================
+   The month at a glance: what's left in every spending category, how the month is pacing,
+   the bills as tickets, the last debt, and spare money. */
+const CAT_COLORS = ['#3F8463', '#B08A2E', '#C2714F', '#8A6690', '#4F78A3', '#6B7F3A', '#A0525F', '#2F7C86'];
+function catColor(id) {
+  const env = S.plan.lines.filter((l) => l.kind === 'envelope' && l.id !== 'other');
+  const i = env.findIndex((l) => l.id === id);
+  return i < 0 ? '#7C766A' : CAT_COLORS[i % CAT_COLORS.length];
+}
+const PACE = { ahead: ['Room to spare', 'g'], onpace: ['On pace', 'n'], slow: ['Slow down', 'w'], over: ['Over', 'o'], none: ['No plan', 'n'] };
+const weeksOf = (amount, monthly) => { const w = monthly > 0 ? (amount / monthly) * 4.3 : 0; return w < 1 ? 'less than a week' : w < 1.5 ? 'about a week' : `about ${Math.round(w)} weeks`; };
+const nameIn = (id) => { const l = E.lineById(S, id); return l ? l.name : 'Other'; };
+
+function monthScreen() {
+  const t = today();
+  const c = E.cycleInfo(S, t);
+  const cats = E.categories(S, c.key, t);
+  const left = cats.reduce((a, x) => a + x.left, 0);
+  const plan = cats.reduce((a, x) => a + x.plan, 0);
+  const scr = h('main', { class: 'screen month' });
+  put(scr, topline(E.longDate(t)));
+
+  // hero: left this month + pace
+  const even = Math.round((plan * c.daysLeft) / c.length / 100) * 100; // whole pounds, a pace line never needs piastres
+  const ahead = left - even;
+  const pb = h('div', { class: 'pacebar', 'aria-hidden': 'true' }, h('i'), h('b'));
+  pb.firstChild.style.width = `${Math.max(0, Math.min(100, plan > 0 ? (left / plan) * 100 : 0))}%`;
+  pb.lastChild.style.left = `${(c.daysLeft / c.length) * 100}%`;
+  const paceTxt = c.dayIndex === 1
+    ? h('p', { class: 'pacet', text: 'A fresh month. The line moves as the days pass, so you can see if you’re ahead.' })
+    : h('p', { class: 'pacet' }, h('b', { class: 'num', text: ahead >= 0 ? `${money(ahead)} ahead` : `${money(-ahead)} behind` }), ahead >= 0 ? ' of an even month.' : ' an even month. Go easy for a few days.', ' The line is where you’d be spending the same every day.');
+  put(scr, h('section', { class: 'hero' },
+    h('div', { class: 'label', text: 'Left this month' }),
+    h('div', { class: 'big num' + (left < 0 ? ' over' : '') }, h('span', { text: (left < 0 ? '−' : '') + money(Math.abs(left)) }), h('span', { class: 'cur', text: 'EGP' })),
+    h('div', { class: 'subrow' },
+      h('span', { class: 'sub', text: c.daysLeft === 1 ? 'Last day before payday' : `${plural(c.daysLeft, 'day', 'days')} to payday · ${E.shortDate(c.nextPayday)}` }),
+      h('button', { class: 'paidbtn', text: 'I got paid', onclick: () => openIncome() })),
+    pb, paceTxt));
+
+  put(scr, ...monthCards(t, c));
+
+  // spending tiles
+  put(scr, h('h2', { class: 'sec' }, 'Spending', h('span', { class: 'r muted', text: 'tap to log or move money' })));
+  const tiles = h('div', { class: 'tiles' });
+  for (const x of cats) {
+    const p = x.plan > 0 ? Math.max(0, Math.min(1, x.left / x.plan)) : 0;
+    const [pt, pc] = PACE[E.paceOf(x, c.daysLeft, c.length)];
+    const tile = h('button', { class: 'tile', 'data-id': x.line.id, onclick: () => openCat(x.line.id) },
+      h('i', { class: 'fill' }), x.plan > 0 ? h('i', { class: 'pl' }) : null,
+      h('span', { class: 'tn', text: x.line.name }),
+      h('span', { class: 'tp ' + pc, text: pt }),
+      h('span', { class: 'tv num', text: (x.left < 0 ? '−' : '') + money(Math.abs(x.left)) }),
+      h('span', { class: 'to', text: (x.plan === 0 ? 'spent, no plan' : x.left < 0 ? `over the ${money(x.plan)}` : `left of ${money(x.plan)}`) + (x.moved ? ` · ${money(x.moved)} to spare` : '') + (x.line.usual != null ? ' · this month' : '') }));
+    tile.style.setProperty('--c', catColor(x.line.id));
+    tile.querySelector('.fill').style.height = `${p * 100}%`;
+    const pl = tile.querySelector('.pl'); if (pl) pl.style.bottom = `${(c.daysLeft / c.length) * 100}%`;
+    tiles.append(tile);
+  }
+  put(scr, tiles);
+
+  // bills as tickets
+  const tk = E.billTickets(S, c.key);
+  if (tk.length) {
+    const tot = tk.reduce((a, b) => a + b.line.amount, 0), paid = tk.filter((b) => b.paid).reduce((a, b) => a + b.line.amount, 0);
+    put(scr, h('h2', { class: 'sec' }, 'Bills', h('span', { class: 'r muted', text: 'tap one to change it' })),
+      h('div', { class: 'billsum' }, h('span', { class: 'serif num', text: money(paid) }), ` of ${money(tot)} paid${paid >= tot ? ' · all done' : ''}`));
+    const seg = h('div', { class: 'bseg', 'aria-hidden': 'true' });
+    for (const b of tk) { const i = h('i', { class: b.paid ? 'p' : '' }); i.style.flex = String(Math.max(1, b.line.amount)); seg.append(i); }
+    put(scr, seg);
+    const row = h('div', { class: 'tickets' });
+    for (const b of tk) {
+      const dotsEl = b.more != null && b.more <= 11 ? h('span', { class: 'bdots', 'aria-hidden': 'true' }, Array.from({ length: b.more + 1 }, (_, k) => h('i', { class: k === 0 ? (b.paid ? 'd' : 'now') : '' }))) : null;
+      const foot = b.more != null
+        ? [dotsEl, h('span', { text: b.more === 0 ? 'This is the last one' : `${b.more} more · last ${E.monthShort(b.line.until)}` })]
+        : [h('span', { text: b.paid ? 'Every month' : b.due <= today() ? 'Not paid yet' : `Due ${E.shortDate(b.due)}` })];
+      row.append(h('button', { class: 'ticket' + (b.paid ? '' : ' due'), 'data-id': b.line.id, onclick: () => openBill(b.line.id) },
+        h('span', { class: 'tk', text: b.line.name }),
+        h('span', { class: 'ta num', text: money(b.line.amount) }),
+        b.line.usual != null ? h('span', { class: 'tonce', text: 'this month only' }) : null,
+        h('span', { class: 'tf' }, foot),
+        b.paid ? h('span', { class: 'stamp', text: 'Paid' }) : h('span', { class: 'paynow', text: 'Tap when paid' })));
+    }
+    row.append(h('button', { class: 'ticket add', onclick: () => openBill(null) }, h('span', { class: 'plus2', 'aria-hidden': 'true', text: '+' }), h('span', { class: 'tk', text: 'Add a bill' })));
+    put(scr, row);
+  }
+
+  // spare money teaser
+  const free = E.freeSpare(S);
+  put(scr, h('button', { class: 'card green', style: { display: 'block', width: '100%', textAlign: 'left', marginTop: '26px' }, onclick: () => goTab('spare') },
+    h('div', { class: 'k', text: 'Spare money' }),
+    h('div', { class: 't num', text: `${money(E.savingsBalance(S))} EGP` }),
+    h('div', { class: 'd', text: `${money(Math.max(0, free))} free to use${S.jars.length ? ` · ${plural(S.jars.length, 'jar', 'jars')}` : ''}. Open ›` })));
+  const n = E.streak(S, t);
+  if (n >= 2) put(scr, h('p', { class: 'muted', style: { textAlign: 'center', fontSize: '13px', marginTop: '28px' }, text: `${n} days logged in a row` }));
+  return scr;
+}
+function goTab(id) { ui.tab = id; render(); window.scrollTo(0, 0); }
+
+// Cards that need a decision on the month screen. The last debt is always shown; others at most two.
+function monthCards(t, c) {
+  const out = [];
+  if (saveFailed) out.push(card('red', 'Not saved', 'Margin couldn’t save on this phone', 'Your last change may be lost if you close the app. Make a backup now.', [h('button', { class: 'btn ink', text: 'Back up now', onclick: exportBackup })]));
+  const debt = E.totalDebt(S);
+  if (debt > 0) {
+    const can = E.savingsBalance(S) - E.inJars(S);
+    const ds = E.debtsOrdered(S).filter((d) => E.debtBalance(S, d) > 0);
+    const paidSoFar = ds.reduce((a, d) => a + Math.max(0, d.balance - E.debtBalance(S, d)), 0);
+    out.push(card('red', ds.length === 1 ? 'Last debt' : 'Debts', `${money(debt)} EGP to pay back`,
+      `${paidSoFar > 0 ? `${money(paidSoFar)} paid so far. ` : ''}${can >= debt ? 'Your spare money covers it. One tap and you’re debt free.' : can > 0 ? 'Your spare money covers part of it.' : 'Add to spare money to pay it back.'}`,
+      [h('button', { class: 'btn ink', text: 'Pay from spare', onclick: openPayDebt })]));
+  }
+  const queue = [];
+  const due = E.paydayDue(S, t);
+  if (due && S.meta.paidAsk !== t && E.prevKey(due) >= S.plan.startKey) {
+    queue.push(card('green', 'Payday', 'Did your salary come in?', 'Record it, and what’s left from last month moves to spare money.', [
+      h('button', { class: 'btn green', text: 'I got paid', onclick: () => openIncome() }),
+      h('button', { class: 'btn quiet', text: 'Later', onclick: () => commit(() => { S.meta.paidAsk = t; }, null) })]));
+  } else if (c.daysLeft <= 5 && S.meta.paidAsk !== t) {
+    queue.push(card('', 'Payday', 'Got paid already?', `Your new month starts ${c.daysLeft === 1 ? 'tomorrow' : `on ${E.shortDate(c.nextPayday)}`}. If your salary came early, start it from the day it landed.`, [
+      h('button', { class: 'btn ink', text: 'I got paid', onclick: () => openIncome() }),
+      h('button', { class: 'btn quiet', text: 'Not yet', onclick: () => commit(() => { S.meta.paidAsk = t; }, null) })]));
+  }
+  for (const task of E.pendingTasks(S)) {
+    const until = E.daysBetween(t, task.due);
+    if (until > 3) continue;
+    const when = until > 1 ? `Due in ${until} days · ${E.shortDate(task.due)}` : until === 1 ? 'Due tomorrow' : until === 0 ? 'Due today' : `Overdue since ${E.shortDate(task.due)}`;
+    queue.push(card(until < 0 ? 'red' : '', when, `${task.title} · ${money(task.amount)} EGP`, task.from === 'savings' ? 'Pay this from spare money.' : 'Pay this from this month’s money.', [h('button', { class: 'btn ink', text: 'Mark as paid', onclick: () => payTask(task) })]));
+  }
+  const lb = S.meta.lastBackup;
+  if (!ui.laterBackup && S.entries.length >= 10 && (!lb || Date.now() - lb > 14 * 864e5)) {
+    queue.push(card('', 'Keep it safe', 'Back up your log', 'Everything lives only on this phone. A backup saves a copy to your Files.', [
+      h('button', { class: 'btn ink', text: 'Back up now', onclick: exportBackup }),
+      h('button', { class: 'btn quiet', text: 'Later', onclick: () => { ui.laterBackup = true; render(); } })]));
+  }
+  if (isIOS() && !isStandalone()) queue.push(card('', 'Make it an app', 'Add Margin to your Home Screen', 'It opens full screen, works offline, and Safari won’t tidy away your data.', [h('button', { class: 'btn line', text: 'Show me how', onclick: openSetupTips })]));
+  return out.concat(queue.slice(0, 2));
+}
+
+/* ---------------- a spending category ---------------- */
+function openCat(lineId) {
+  const t = today();
+  openSheet(nameIn(lineId), (body, api) => {
+    const c = E.cycleInfo(S, t);
+    const x = E.categories(S, c.key, t).find((y) => y.line.id === lineId);
+    if (!x) { api.close(); return; }
+    api.setTitle(x.line.name);
+    const lede = x.left >= 0 ? [h('b', { class: 'num', text: money(x.left) }), ` left of ${money(x.plan)} this month.`] : [h('b', { class: 'num neg', text: money(-x.left) }), ` over the ${money(x.plan)} plan.`];
+    put(body, h('p', { class: 'lede' }, lede, x.moved ? ` You moved ${money(x.moved)} to spare.` : '', x.line.usual != null ? ` Usually ${money(x.line.usual)}.` : ''),
+      h('button', { class: 'btn ink wide', style: { marginTop: '16px' }, text: 'Log a spend here', onclick: () => { api.close(); openAdd({ lineId }); } }),
+      x.left > 0 ? h('button', { class: 'btn line wide', style: { marginTop: '8px' }, text: 'Move to spare', onclick: () => { api.close(); openMove(lineId); } }) : null,
+      x.left > 0 ? h('p', { class: 'why', style: { margin: '6px 4px 0' }, text: `Won’t need all of it this month? Move what you won’t use. Next month it’s back to ${money(x.line.usual != null ? x.line.usual : x.plan)}.` }) : null,
+      x.moved ? h('button', { class: 'btn quiet wide', style: { marginTop: '6px' }, text: `Bring the ${money(x.moved)} back`, onclick: () => {
+        api.close();
+        commit(() => { S.savingsLog = S.savingsLog.filter((s) => !(s.src === 'move' && s.key === c.key && s.lineId === lineId)); }, `${money(x.moved)} EGP back in ${x.line.name}.`);
+      } }) : null,
+      x.line.id !== 'other' ? h('button', { class: 'btn line wide', style: { marginTop: '8px' }, text: 'Change the plan', onclick: () => { api.close(); openPlanAmount(lineId); } }) : null,
+      h('button', { class: 'btn quiet wide', style: { marginTop: '6px' }, text: 'See what you spent', onclick: () => { api.close(); ui.tab = 'log'; ui.logFilter = lineId; render(); window.scrollTo(0, 0); } }));
+  });
+}
+function openMove(lineId) {
+  const t = today(); const c = E.cycleInfo(S, t);
+  const x = E.categories(S, c.key, t).find((y) => y.line.id === lineId);
+  if (!x || x.left <= 0) return;
+  amountSheet({ title: 'Move to spare', label: `How much of ${x.line.name} won’t you need?`, initial: x.left, hint: `Up to ${money(x.left)}. It goes to spare money, and ${x.line.name} has that much less this month.`, confirm: 'Move to spare' }, (p) => {
+    if (p > x.left) { toast(`${x.line.name} only has ${money(x.left)} left.`); return; }
+    commit(() => { S.savingsLog.push({ id: E.uid(), amount: p, date: t, src: 'move', key: c.key, lineId, note: '', ts: Date.now() }); }, `${money(p)} EGP moved to spare money.`);
+  });
+}
+// "This month only" or "every month": the same choice for categories and bills.
+function whenPicker(st, onChange) {
+  const wrap = h('div', { class: 'seg2', role: 'group', 'aria-label': 'When' });
+  const b = (id, label) => h('button', { class: st.when === id ? 'on' : '', 'aria-pressed': st.when === id ? 'true' : 'false', text: label, onclick: () => { st.when = id; wrap.querySelectorAll('button').forEach((x) => { const on = x.textContent === label; x.classList.toggle('on', on); x.setAttribute('aria-pressed', on ? 'true' : 'false'); }); onChange && onChange(); } });
+  wrap.append(b('once', 'This month only'), b('all', 'Every month'));
+  return wrap;
+}
+function setAmount(key, lineId, p, when) {
+  const line = E.lineById(S, lineId);
+  if (when === 'once') {
+    if (p === line.amount) { if (S.overrides[key]) { delete S.overrides[key][lineId]; if (!Object.keys(S.overrides[key]).length) delete S.overrides[key]; } }
+    else (S.overrides[key] ||= {})[lineId] = p;
+  } else {
+    line.amount = p;
+    if (S.overrides[key]) { delete S.overrides[key][lineId]; if (!Object.keys(S.overrides[key]).length) delete S.overrides[key]; }
+  }
+}
+function openPlanAmount(lineId) {
+  const t = today(); const c = E.cycleInfo(S, t);
+  const st = { when: 'all' };
+  openSheet(`Plan for ${nameIn(lineId)}`, (body, api) => {
+    const x = E.categories(S, c.key, t).find((y) => y.line.id === lineId) || { plan: E.lineIn(S, c.key, lineId).amount, spent: 0 };
+    const input = h('input', { type: 'text', inputmode: 'decimal', autocomplete: 'off', value: rawFromP(x.plan), 'aria-label': 'Amount' });
+    const msg = h('div', { class: 'why', style: { marginTop: '10px', minHeight: '20px' } });
+    const hint = () => {
+      const p = E.parseAmount(input.value);
+      if (p == null || p === x.plan) { msg.textContent = ''; return; }
+      msg.textContent = p < x.spent ? `You’ve already spent ${money(x.spent)}, so it will show as over.` : `${p > x.plan ? money(p - x.plan) + ' more' : money(x.plan - p) + ' less'} ${st.when === 'once' ? 'this month only.' : 'every month from now on.'}`;
+    };
+    input.addEventListener('input', hint);
+    put(body, h('p', { class: 'lede', text: `Now ${money(x.plan)} this month. You’ve spent ${money(x.spent)}.` }),
+      h('div', { class: 'field' }, h('label', { text: 'New amount' }), input), whenPicker(st, hint), msg,
+      h('button', { class: 'btn ink wide', style: { marginTop: '12px' }, text: 'Save plan', onclick: () => {
+        const p = E.parseAmount(input.value);
+        if (p == null || p <= 0) { msg.textContent = 'Type an amount, like 5000.'; return; }
+        api.close();
+        commit(() => setAmount(c.key, lineId, p, st.when), `${nameIn(lineId)}: ${money(p)} ${st.when === 'once' ? 'this month' : 'a month'}.`);
+      } }));
+  });
+}
+
+/* ---------------- bills ---------------- */
+function openBill(lineId) {
+  const t = today(); const c = E.cycleInfo(S, t);
+  const st = { when: 'all', more: null, confirmRemove: false };
+  openSheet(lineId ? nameIn(lineId) : 'Add a bill', (body, api) => {
+    const b = lineId ? E.billTickets(S, c.key).find((x) => x.line.id === lineId) : null;
+    if (lineId && !b) { api.close(); return; }
+    if (b && st.more == null) st.more = b.more;
+    const name = h('input', { type: 'text', maxlength: '40', placeholder: 'Internet', autocomplete: 'off', 'aria-label': 'Name' });
+    const amount = h('input', { type: 'text', inputmode: 'decimal', autocomplete: 'off', value: b ? rawFromP(b.line.amount) : '', placeholder: '500', 'aria-label': 'Amount' });
+    const msg = h('div', { class: 'why', style: { marginTop: '10px', minHeight: '20px' } });
+    const hint = () => {
+      if (!b) return; const p = E.parseAmount(amount.value);
+      msg.textContent = p == null || p === b.line.amount ? '' : `${p > b.line.amount ? money(p - b.line.amount) + ' more' : money(b.line.amount - p) + ' less'} ${st.when === 'once' ? `this month only. Next month it’s ${money(b.line.usual != null ? b.line.usual : b.line.amount)} again.` : 'every month from now on.'}`;
+    };
+    amount.addEventListener('input', hint);
+    if (b) {
+      put(body, h('p', { class: 'lede', text: `${money(b.line.amount)} EGP${b.line.usual != null ? ` this month (usually ${money(b.line.usual)})` : ' every month'}. ${b.paid ? 'Paid.' : 'Not paid yet.'}` }),
+        h('button', { class: 'btn wide ' + (b.paid ? 'line' : 'ink'), style: { marginTop: '14px' }, text: b.paid ? 'Mark as not paid' : 'Mark as paid', onclick: () => {
+          api.close();
+          commit(() => {
+            if (b.paid) { if (S.bills[c.key]) { delete S.bills[c.key][lineId]; if (!Object.keys(S.bills[c.key]).length) delete S.bills[c.key]; } }
+            else (S.bills[c.key] ||= {})[lineId] = { date: t, amount: b.line.amount, ts: Date.now() };
+          }, b.paid ? `${b.line.name} marked as not paid.` : `${b.line.name} paid.`);
+        } }));
+    } else put(body, h('p', { class: 'lede', text: 'A fixed payment that comes every month.' }), h('div', { class: 'field' }, h('label', { text: 'What is it?' }), name));
+    put(body, h('div', { class: 'field' }, h('label', { text: 'Amount' }), amount));
+    if (b) put(body, whenPicker(st, hint));
+    if (b && b.more != null) {
+      const val = h('b', { class: 'num', text: String(st.more) });
+      const ends = h('span', { class: 'why', style: { margin: 0 } });
+      const show = () => { val.textContent = String(st.more); ends.textContent = st.more === 0 ? 'this is the last one' : `last one ${E.monthShort(E.addKeys(c.key, st.more))}`; };
+      const step = (d) => h('button', { 'aria-label': d < 0 ? 'One fewer' : 'One more', text: d < 0 ? '−' : '+', onclick: () => { st.more = Math.max(0, Math.min(120, st.more + d)); show(); } });
+      put(body, h('div', { class: 'field' }, h('label', { text: 'Payments left after this month' }), h('div', { class: 'stepper' }, step(-1), val, step(1), ends)));
+      show();
+    }
+    put(body, msg, h('button', { class: 'btn green wide', style: { marginTop: '12px' }, text: b ? 'Save changes' : 'Add bill', onclick: () => {
+      const p = E.parseAmount(amount.value);
+      const nm = b ? b.line.name : name.value.trim().slice(0, 40);
+      if (!nm) { msg.textContent = 'Give it a name.'; return; }
+      if (p == null || p <= 0) { msg.textContent = 'Type an amount, like 500.'; return; }
+      api.close();
+      commit(() => {
+        if (!b) { S.plan.lines.push({ id: E.uid(), name: nm, group: 'fixed', kind: 'bill', amount: p, from: c.key, until: null, dueDay: null, note: '', system: false }); return; }
+        if (p !== b.line.amount) setAmount(c.key, lineId, p, st.when);
+        if (b.more != null && st.more !== b.more) E.lineById(S, lineId).until = E.addKeys(c.key, st.more);
+      }, b ? `${nm} updated.` : `${nm} added to your bills.`);
+    } }));
+    if (b) put(body, h('button', { class: 'btn quiet wide danger', style: { marginTop: '4px' }, text: st.confirmRemove ? 'Tap again to remove' : 'Remove this bill', onclick: () => {
+      if (!st.confirmRemove) { st.confirmRemove = true; api.refresh(); return; }
+      api.close();
+      commit(() => { const l = E.lineById(S, lineId); l.until = b.paid ? c.key : E.prevKey(c.key); if (l.from && l.until < l.from) l.from = l.until; }, `${b.line.name} removed${b.paid ? ' from next month' : ''}.`);
+    } }));
+    if (!b) setTimeout(() => name.focus(), 250);
+  });
+}
+
+/* ---------------- debt, spare money, jars ---------------- */
+function openPayDebt() {
+  const debt = E.totalDebt(S);
+  const can = Math.max(0, E.savingsBalance(S) - E.inJars(S));
+  amountSheet({ title: 'Pay back', label: 'How much are you paying now?', initial: Math.min(debt, can) || debt,
+    hint: can >= debt ? `All ${money(debt)} clears it. Spare money after: ${money(E.savingsBalance(S) - debt)}.` : `Spare money outside jars: ${money(can)}. Pay what you can now, the rest later.`, confirm: 'Pay from spare' }, (p) => {
+    if (p > debt) { toast(`Only ${money(debt)} is left to pay.`); return; }
+    if (p > can) { toast(`That’s more than your spare money outside jars (${money(can)}).`); return; }
+    commit(() => { recordDebtPayment(p, 'savings'); }, p >= debt ? 'Debt paid off.' : `${money(p)} EGP paid. ${money(debt - p)} to go.`, { celebrate: true });
+  });
+}
+function addToSpare() {
+  amountSheet({ title: 'Add to spare', label: 'How much?', hint: 'Money from outside the plan: a bonus, a gift, cash you’re putting aside.', confirm: 'Add to spare' }, (p) => {
+    commit(() => { S.savingsLog.push({ id: E.uid(), amount: p, date: today(), src: 'manual', note: '', ts: Date.now() }); }, `${money(p)} EGP added to spare money.`);
+  });
+}
+function spareScreen() {
+  const t = today();
+  const bal = E.savingsBalance(S), inJ = E.inJars(S), debt = E.totalDebt(S), free = bal - inJ - debt;
+  const key = E.planStarted(S, t) ? E.cycleKeyFor(S, t) : S.plan.startKey;
+  const scr = h('main', { class: 'screen' });
+  put(scr, topline('Spare money'));
+  put(scr, h('section', { class: 'hero' },
+    h('div', { class: 'label', text: 'Free to use' }),
+    h('div', { class: 'big num' + (free < 0 ? ' over' : '') }, h('span', { text: (free < 0 ? '−' : '') + money(Math.abs(free)) }), h('span', { class: 'cur', text: 'EGP' })),
+    h('div', { class: 'sub', text: free > 0 ? `Covers ${weeksOf(free, E.planTotal(S, key))} of your usual month.` : free === 0 ? 'Everything here has a job.' : 'You’ve promised more than you have. Add money or shrink a jar.' })));
+  const whole = Math.max(bal, Math.max(0, free) + inJ + debt, 1);
+  const split = h('div', { class: 'split spare', 'aria-hidden': 'true' });
+  [[Math.max(0, free), 'var(--green-2)'], [inJ, '#9DB8A8'], [Math.min(debt, Math.max(0, bal)), '#D9A894']].forEach(([v, col]) => { if (v > 0) { const i = h('i'); i.style.flex = String(v / whole); i.style.background = col; split.append(i); } });
+  put(scr, split, h('div', { class: 'keys' },
+    h('span', { class: 'k1', text: `Free ${money(Math.max(0, free))}` }), inJ ? h('span', { class: 'k2', text: `In jars ${money(inJ)}` }) : null,
+    debt ? h('span', { class: 'k3', text: `For debt ${money(debt)}` }) : null, h('span', { class: 'kt', text: `Total ${money(bal)}` })),
+    h('div', { class: 'acts-row' }, h('button', { class: 'btn ink', text: 'Add to spare', onclick: addToSpare }), h('button', { class: 'btn line', text: 'Spend from spare', onclick: () => openAdd({ pot: 'spare' }) })));
+  if (debt > 0) put(scr, card('red', 'Last debt', `${money(debt)} EGP to pay back`, 'It’s set aside from your spare money until you pay it.', [h('button', { class: 'btn ink', text: 'Pay from spare', onclick: openPayDebt })]));
+  put(scr, h('h2', { class: 'sec' }, 'Jars', h('span', { class: 'r muted', text: 'for costs you can see coming' })));
+  if (!S.jars.length) put(scr, h('p', { class: 'why', style: { margin: '0 0 6px' }, text: 'Car service in March? Eid gifts? Give a coming cost its own jar so you don’t spend that money by mistake.' }));
+  const shelf = h('div', { class: 'shelf' });
+  S.jars.forEach((j, k) => {
+    const need = j.goal - j.have;
+    const months = j.month ? Math.max(1, E.keyDiff(key, j.month)) : null;
+    const b = h('button', { class: 'jarb', 'data-id': j.id, onclick: () => openJar(j.id) });
+    b.innerHTML = jarSvg(j, k);
+    put(b, h('i', { class: 'ledge' }), h('b', { text: j.name }), h('span', { class: 'num', text: `${money(j.have)} / ${money(j.goal)}` }),
+      h('small', { text: need <= 0 ? 'Ready' : months && j.month > key ? `about ${money(Math.ceil(need / months / 5000) * 5000)}/mo · ${E.monthShort(j.month).slice(0, 3)}` : `${money(need)} to go` }));
+    if (need <= 0) b.querySelector('small').classList.add('ready');
+    shelf.append(b);
+  });
+  if (S.jars.length < E.MAX_JARS) {
+    const add = h('button', { class: 'jarb add', onclick: () => openJarEdit(null) });
+    add.innerHTML = jarSvg(null, 0);
+    put(add, h('i', { class: 'ledge' }), h('b', { text: 'New jar' }), h('small', { text: S.jars.length ? 'a coming cost' : 'car service, Eid…' }));
+    shelf.append(add);
+  }
+  put(scr, shelf);
+  if (S.jars.length >= E.MAX_JARS) put(scr, h('p', { class: 'why', style: { marginTop: '10px' }, text: 'Five jars is the most, to keep this calm. Use or delete one to make room.' }));
+  return scr;
+}
+const JAR_COLS = ['#3F8463', '#C2714F', '#4F78A3', '#8A6690', '#B08A2E'];
+// Drawn from numbers and fixed colours only (no user text inside), so it's safe as markup.
+function jarSvg(j, k) {
+  const body = 'M22 34 Q18 34 18 42 V108 Q18 120 32 120 H68 Q82 120 82 108 V42 Q82 34 78 34 Z';
+  if (!j) return `<svg viewBox="0 0 100 128" aria-hidden="true"><rect x="28" y="16" width="44" height="12" rx="3" fill="none" stroke="#A9A293" stroke-width="2" stroke-dasharray="4 4"/><path d="${body}" fill="none" stroke="#A9A293" stroke-width="2" stroke-dasharray="5 5"/><path d="M50 62v28M36 76h28" stroke="#7C766A" stroke-width="3" stroke-linecap="round"/></svg>`;
+  const p = Math.max(0, Math.min(1, j.have / j.goal)), lvl = (118 - 84 * p).toFixed(1), col = JAR_COLS[k % JAR_COLS.length], ready = p >= 1;
+  return `<svg viewBox="0 0 100 128" aria-hidden="true"><defs><clipPath id="jc${k}"><path d="${body}"/></clipPath></defs>
+  <rect x="28" y="16" width="44" height="12" rx="3" fill="${ready ? col : '#1B1A17'}"/><rect x="25" y="26" width="50" height="9" rx="3" fill="#45423B"/>
+  <path d="${body}" fill="#FAF8F3"/><g clip-path="url(#jc${k})"><rect x="0" y="${lvl}" width="100" height="130" fill="${col}" opacity=".85"/>${p > 0 && p < 1 ? `<path d="M0 ${lvl} q12 -5 25 0 t25 0 t25 0 t25 0 v6 H0z" fill="${col}"/>` : ''}</g>
+  <path d="${body}" fill="none" stroke="#1B1A17" stroke-width="2.5"/><path d="M27 46 V96" stroke="#fff" stroke-width="4" stroke-linecap="round" opacity=".55"/>
+  ${ready ? `<circle cx="74" cy="20" r="11" fill="${col}" stroke="#FAF8F3" stroke-width="3"/><path d="M69 20l4 4 7-8" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round"/>` : ''}</svg>`;
+}
+function openJar(id) {
+  let confirmDel = false;
+  openSheet('Jar', (body, api) => {
+    const j = S.jars.find((x) => x.id === id);
+    if (!j) { api.close(); return; }
+    api.setTitle(j.name);
+    const need = j.goal - j.have;
+    put(body, h('p', { class: 'lede' }, h('b', { class: 'num', text: money(j.have) }), ` of ${money(j.goal)} ready${j.month ? `, for ${E.monthYear(j.month)}` : ''}.`),
+      need > 0 ? h('button', { class: 'btn green wide', style: { marginTop: '16px' }, text: 'Add money to this jar', onclick: () => { api.close(); fillJar(id); } }) : null,
+      h('button', { class: 'btn wide ' + (need > 0 ? 'line' : 'ink'), style: { marginTop: need > 0 ? '8px' : '16px' }, text: 'Pay for it now', onclick: () => { api.close(); openAdd({ pot: id }); } }),
+      h('button', { class: 'btn quiet wide', style: { marginTop: '6px' }, text: 'Edit', onclick: () => { api.close(); openJarEdit(id); } }),
+      h('button', { class: 'btn quiet wide danger', text: confirmDel ? 'Tap again to delete' : `Delete jar${j.have ? ' (money goes back to spare)' : ''}`, onclick: () => {
+        if (!confirmDel) { confirmDel = true; api.refresh(); return; }
+        api.close(); commit(() => { S.jars = S.jars.filter((x) => x.id !== id); }, `${j.name} jar deleted. Its money is free again.`);
+      } }));
+  });
+}
+function openJarEdit(id) {
+  const t = today();
+  const key = E.planStarted(S, t) ? E.cycleKeyFor(S, t) : S.plan.startKey;
+  const j = id ? S.jars.find((x) => x.id === id) : null;
+  if (!j && S.jars.length >= E.MAX_JARS) { toast('Five jars is the most.'); return; }
+  openSheet(j ? 'Edit jar' : 'New jar', (body, api) => {
+    const free = Math.max(0, E.freeSpare(S));
+    const name = h('input', { type: 'text', maxlength: '30', placeholder: 'Car service', autocomplete: 'off', value: j ? j.name : '', 'aria-label': 'What is it for?' });
+    const goal = h('input', { type: 'text', inputmode: 'decimal', placeholder: '5,000', autocomplete: 'off', value: j ? rawFromP(j.goal) : '', 'aria-label': 'How much will it cost?' });
+    const month = h('select', { 'aria-label': 'When, roughly?' }, h('option', { value: '', text: 'No date' }), Array.from({ length: 18 }, (_, i) => { const k = E.addKeys(key, i + 1); return h('option', { value: k, text: E.monthYear(k), selected: j && j.month === k ? true : null }); }));
+    const have = h('input', { type: 'text', inputmode: 'decimal', placeholder: '0', autocomplete: 'off', 'aria-label': 'Put in now' });
+    const err = h('div', { class: 'errmsg' });
+    put(body, h('p', { class: 'lede', text: j ? 'Change the name, cost or month.' : 'A cost you can see coming. The money stays in spare money, it just gets a job.' }),
+      h('div', { class: 'field' }, h('label', { text: 'What is it for?' }), name),
+      h('div', { class: 'field' }, h('label', { text: 'How much will it cost?' }), goal),
+      h('div', { class: 'field' }, h('label', { text: 'When, roughly?' }), month),
+      j ? null : h('div', { class: 'field' }, h('label', { text: `Put in now · ${money(free)} free` }), have),
+      err, h('button', { class: 'btn ink wide', style: { marginTop: '14px' }, text: j ? 'Save' : 'Make jar', onclick: () => {
+        const n = name.value.trim().slice(0, 30), g = E.parseAmount(goal.value), hv = j ? j.have : (have.value.trim() ? E.parseAmount(have.value) : 0);
+        if (!n) { err.textContent = 'Give it a name.'; return; }
+        if (g == null || g <= 0) { err.textContent = 'How much will it cost?'; return; }
+        if (hv == null || hv < 0) { err.textContent = 'Type an amount to put in, or leave it empty.'; return; }
+        if (!j && hv > free) { err.textContent = `You have ${money(free)} free to put in.`; return; }
+        if (!j && hv > g) { err.textContent = 'That’s more than it costs.'; return; }
+        api.close();
+        commit(() => {
+          if (j) { const x = S.jars.find((y) => y.id === id); x.name = n; x.goal = g; x.month = month.value || null; x.have = Math.min(x.have, g); }
+          else S.jars.push({ id: E.uid(), name: n, goal: g, have: hv, month: month.value || null, ts: Date.now() });
+        }, j ? 'Jar updated.' : `${n} jar made.`, { react: () => (!j && hv >= g ? { kind: 'jar', name: n } : null) });
+      } }));
+    if (!j) setTimeout(() => name.focus(), 250);
+  });
+}
+function fillJar(id) {
+  const j = S.jars.find((x) => x.id === id); if (!j) return;
+  const need = j.goal - j.have, free = Math.max(0, E.freeSpare(S));
+  amountSheet({ title: `Add to ${j.name}`, label: 'How much?', initial: Math.min(need, free) || null, hint: `${money(need)} to go. You have ${money(free)} free spare money.`, confirm: 'Add to jar' }, (p) => {
+    if (p > free) { toast(`You have ${money(free)} free.`); return; }
+    const add = Math.min(p, need);
+    commit(() => { const x = S.jars.find((y) => y.id === id); x.have += add; }, add < p ? `${money(add)} EGP added. That fills it.` : `${money(add)} EGP added to ${j.name}.`, { react: () => (j.have + add >= j.goal ? { kind: 'jar', name: j.name } : null) });
+  });
+}
+
+/* ---------------- I got paid ---------------- */
+function openIncome() {
+  const t = today();
+  const st = { date: t, raw: null, lo: null, loFor: null };
+  openSheet('I got paid', (body, api) => {
+    const res = E.paidOn(S, st.date);
+    const pick = h('input', { type: 'date', value: st.date, max: t, min: E.addDays(t, -45), 'aria-label': 'Pick a date' });
+    Object.assign(pick.style, { position: 'absolute', inset: '0', opacity: '0', width: '100%', height: '100%' });
+    pick.addEventListener('change', () => { if (E.isValidISO(pick.value) && pick.value <= t) { st.date = pick.value; api.refresh(); } });
+    const d = (iso, label) => h('button', { class: 'opt' + (st.date === iso ? ' on' : ''), onclick: () => { st.date = iso; api.refresh(); } }, label);
+    const older = st.date < E.addDays(t, -1);
+    put(body, h('div', { class: 'add-lbl', style: { textAlign: 'left', margin: '4px 0 8px' }, text: 'When did it land?' }),
+      h('div', { class: 'daypick' }, d(t, 'Today'), d(E.addDays(t, -1), 'Yesterday'), h('label', { class: 'opt' + (older ? ' on' : ''), style: { position: 'relative' } }, older ? E.shortDate(st.date) : 'Pick a date', pick)));
+    if (!res.ok) {
+      put(body, h('p', { class: 'warnline', style: { marginTop: '14px', textAlign: 'left' }, text: res.reason === 'far' ? `That’s more than ${E.PAID_WINDOW} days from your usual payday, the ${ordinal(S.plan.payday)}. If your payday has changed for good, change it in Edit plan.` : res.reason === 'before-plan' ? 'Your plan hadn’t started yet on that day.' : 'That day would squeeze out a whole month. Pick a day closer to your usual payday.' }));
+      if (res.reason === 'far') put(body, h('button', { class: 'btn line wide', style: { marginTop: '8px' }, text: 'Edit plan', onclick: () => { api.close(); openEditor(); } }));
+      return;
+    }
+    const key = res.key, pk = E.prevKey(key);
+    const sim = E.validateState(JSON.parse(JSON.stringify(S))); E.applyPaidOn(sim, res);
+    const needLeft = pk >= S.plan.startKey && !S.sweeps[pk];
+    const counted = needLeft ? Math.max(0, E.cycleLeftover(sim, pk)) : 0;
+    const prev = S.paydays[key];
+    if (st.raw == null) st.raw = rawFromP(prev ? prev.amount : S.plan.income);
+    if (st.loFor !== st.date) { st.lo = rawFromP(counted); st.loFor = st.date; }
+    const planned = E.planTotal(sim, key);
+    const salary = h('input', { type: 'text', inputmode: 'decimal', autocomplete: 'off', value: st.raw, 'aria-label': 'How much came in?' });
+    const info = h('div', { class: 'why', style: { margin: '8px 2px 0' } });
+    const showInfo = () => {
+      const p = E.parseAmount(salary.value);
+      if (p == null) { info.textContent = ''; return; }
+      const extra = p - planned;
+      info.textContent = extra > 0 ? `Your plan this month is ${money(planned)}. The other ${money(extra)} goes to spare money.` : extra < 0 ? `That’s ${money(-extra)} less than your plan (${money(planned)}). It comes out of spare money.` : 'Exactly your plan.';
+    };
+    salary.addEventListener('input', () => { st.raw = salary.value; showInfo(); });
+    put(body, h('div', { class: 'field' }, h('label', { text: 'How much came in?' }), salary), info);
+    showInfo();
+    let lo = null;
+    if (needLeft) {
+      lo = h('input', { type: 'text', inputmode: 'decimal', autocomplete: 'off', value: st.lo, 'aria-label': 'Left from last month' });
+      lo.addEventListener('input', () => { st.lo = lo.value; });
+      put(body, h('div', { class: 'field' }, h('label', { text: 'Left from last month, moving to spare' }), lo,
+        h('div', { class: 'hint', text: `Margin counted ${money(counted)} from what you logged. Change it if your bank says otherwise.` })));
+    }
+    put(body, h('div', { class: 'found', style: { marginTop: '14px' } }, h('div', { class: 'r' }, h('span', { text: 'New month' }), h('span', { class: 'v num', text: `${E.shortDate(res.start)} – ${E.shortDate(res.end)}` }))));
+    if (prev) put(body, h('p', { class: 'why', style: { marginTop: '8px' }, text: `You recorded ${money(prev.amount)} on ${E.shortDate(prev.date)}. Saving again replaces it.` }));
+    const err = h('div', { class: 'errmsg' });
+    put(body, err, h('button', { class: 'btn green wide', style: { marginTop: '14px' }, text: prev ? 'Save' : 'Start my new month', onclick: () => {
+      const amount = E.parseAmount(salary.value);
+      const left = lo && lo.value.trim() ? E.parseAmount(lo.value) : 0;
+      if (amount == null || amount <= 0) { err.textContent = 'How much came in?'; return; }
+      if (left == null || left < 0) { err.textContent = 'Type what was left, or 0.'; return; }
+      api.close();
+      commit(() => {
+        E.applyPaidOn(S, res);
+        S.savingsLog = S.savingsLog.filter((x) => !(x.src === 'income' && x.key === key));
+        const extra = amount - E.planTotal(S, key);
+        if (extra !== 0) S.savingsLog.push({ id: E.uid(), amount: extra, date: st.date, src: 'income', key, note: '', ts: Date.now() });
+        S.paydays[key] = { amount, date: st.date, ts: Date.now() };
+        if (needLeft) {
+          if (left > 0) S.savingsLog.push({ id: E.uid(), amount: left, date: st.date, src: 'sweep', key: pk, note: '', ts: Date.now() + 1 });
+          S.sweeps[pk] = left > 0 ? 'saved' : 'dismissed';
+          S.meta.fx.cycles[pk] = 1;
+        }
+      }, prev ? 'Salary updated.' : 'New month started.', { react: () => (needLeft && left > 0 ? { kind: 'cycle', left } : null) });
+    } }));
+  });
+}
+
 /* ================= PLAYFUL REACTIONS ================= */
 const reactQueue = [];
 let reactShowing = false;
@@ -519,7 +983,9 @@ function reactionContent(r) {
   if (r.kind === 'over') return { art: artWallet(), title: 'E5th.', sub: `Over today’s share by ${money(r.over)}. Tomorrow’s share: ${money(r.tomorrow)} EGP.`, ms: 2600 };
   if (r.kind === 'bucket') return { art: artReceipt(), title: 'Yalahweeey', sub: `${r.line.name} is ${money(r.over)} over for this cycle. It comes out of your other flexible money.`, ms: 3000 };
   if (r.kind === 'nospend') return { art: artCoin(), title: r.when === 'yesterday' ? 'Zero spend yesterday.' : 'Zero spend today.', sub: 'Your future self says thokran.', ms: 2800 };
-  if (r.kind === 'cycle') return { art: artStamp(), title: 'Bravooo Thara', sub: `Last pay cycle finished under budget${r.left > 0 ? `, with ${money(r.left)} EGP to spare` : ''}.`, ms: 3400 };
+  if (r.kind === 'big') return { art: artWallet(), title: 'E5th.', sub: `That one spend took more than half of what was left in ${r.line.name}. ${money(r.left)} to go.`, ms: 2800 };
+  if (r.kind === 'jar') return { art: artJar(), title: 'Jar ready', sub: `${r.name} is fully covered.`, ms: 2600 };
+  if (r.kind === 'cycle') return { art: artStamp(), title: 'Bravooo Thara', sub: `You closed the month with ${money(r.left)} EGP left. It’s in your spare money now.`, ms: 3400 };
   if (r.kind === 'debt') {
     const card = r.debt.id === 'card' || /card/i.test(r.debt.name);
     return { art: card ? artCardSnap() : artConfetti(), title: card ? 'Elhamdullah 2adar w lataf' : 'yaaaay', sub: `${r.debt.name} is fully paid.`, ms: 3600, party: true };
@@ -546,6 +1012,9 @@ function nextReaction() {
   void root;
 }
 const INK = '#1B1A17', GREEN = '#1E5A43', RED = '#A3452B', GOLD = '#B9A27A', PAPER = '#FAF8F3';
+function artJar() {
+  const w = h('div', { class: 'art' }); w.innerHTML = jarSvg({ have: 1, goal: 1 }, 0); return w;
+}
 function artWallet() {
   return sv('svg', { viewBox: '0 0 120 120', class: 'a-wallet' },
     sv('ellipse', { cx: 60, cy: 104, rx: 34, ry: 4, fill: '#E6E0D2', class: 'shadow' }),
@@ -635,9 +1104,9 @@ const rankLine = (l) => (l.id === 'other' ? 2 : l.group === 'lifestyle' ? 0 : 1)
 function shareLabel(date) { const t = today(); return date === t ? 'Today’s share' : date === E.addDays(t, -1) ? 'Yesterday’s share' : `${E.shortDate(date)} share`; }
 function withEntry(entry) { return { ...S, entries: [...S.entries, entry] }; }
 
-function openAdd() {
+function openAdd(opts = {}) {
   const t = today();
-  const st = { raw: '', date: t, note: '', panel: null, confirmId: null, busy: false, mode: 'pad', smsText: '', smsErr: '', sms: null };
+  const st = { raw: '', date: t, note: '', panel: null, confirmId: null, busy: false, mode: 'pad', smsText: '', smsErr: '', sms: null, prefer: opts.lineId || opts.pot || null };
   let confirmTimer = null;
   openSheet('Add spending', (body, api) => {
     api.setTitle(st.mode === 'sms' ? 'Paste bank SMS' : 'Add spending');
@@ -646,10 +1115,11 @@ function openAdd() {
     const p = E.parseAmount(st.raw || '0') || 0;
     const started = E.planStarted(S, st.date);
     const key = started ? E.cycleKeyFor(S, st.date) : S.plan.startKey;
-    const lines = E.activeLines(S, key).filter((l) => l.kind === 'envelope' && (l.amount > 0 || l.id === 'other')).sort((a, b) => rankLine(a) - rankLine(b));
+    const lines = E.activeLines(S, key).filter((l) => l.kind === 'envelope' && (l.amount > 0 || (l.id === 'other' && !started))).sort((a, b) => rankLine(a) - rankLine(b));
     const cs = started ? E.cycleInfo(S, st.date) : null;
-    const spent = cs ? E.spentByLine(S, cs.start, cs.end) : {};
-    const guess = st.note ? E.guessLine(S, st.note) : null;
+    const catLeft = {};
+    if (cs) for (const x of E.categories(S, cs.key)) catLeft[x.line.id] = x.left;
+    const guess = st.prefer && !st.prefer.startsWith('pot:') ? st.prefer : st.note ? E.guessLine(S, st.note) : null;
 
     // usuals: only on a fresh, today entry
     if (!st.raw && st.date === t && !st.note) {
@@ -665,18 +1135,13 @@ function openAdd() {
     put(body, h('div', { class: 'amount-display' },
       h('div', { class: 'v num' + (st.raw ? '' : ' placeholder'), text: displayRaw(st.raw) }), h('div', { class: 'c', text: 'EGP' })));
     let impact = null;
-    if (E.tracking(S, st.date)) {
+    if (cs) {
+      const ml = E.monthLeft(S, cs.key);
+      const lbl = cs.key === E.cycleKeyFor(S, t) ? 'Left this month ' : 'Left that month ';
+      impact = h('div', { class: 'impact' + (ml < 0 ? ' red' : '') }, lbl, h('b', { class: 'num', text: (ml < 0 ? '−' : '') + money(Math.abs(ml)) }));
+    } else if (E.tracking(S, st.date)) {
       const before = E.safeToSpend(S, st.date);
-      if (!p) {
-        impact = before.leftToday >= 0
-          ? h('div', { class: 'impact' }, st.date === t ? 'Today you can spend ' : 'That day you could spend ', h('b', { class: 'num', text: money(before.leftToday) }))
-          : h('div', { class: 'impact red' }, st.date === t ? 'Today you’re over by ' : 'That day was over by ', h('b', { class: 'num', text: money(-before.leftToday) }));
-      } else {
-        const after = E.safeToSpend(withEntry({ id: 'tmp', date: st.date, amount: p, lineId: 'other', note: '', src: 'quick', ts: 0 }), st.date);
-        const red = after.leftToday < 0;
-        impact = h('div', { class: 'impact' + (red ? ' red' : '') }, `${shareLabel(st.date)} `, h('b', { class: 'num', text: `${money(before.leftToday)} → ${money(after.leftToday)}` }),
-          red ? h('div', { class: 'impact-sub', text: `Over ${st.date === today() ? 'today’s' : 'that day’s'} share by ${money(-after.leftToday)}` }) : null);
-      }
+      impact = h('div', { class: 'impact' }, 'Until payday you can spend ', h('b', { class: 'num', text: money(Math.max(0, before.leftToday)) }), ' today');
     }
     put(body, impact || h('div', { class: 'impact' }));
 
@@ -705,7 +1170,7 @@ function openAdd() {
 
     // buckets: tap = save
     put(body, h('div', { class: 'grid6', role: 'group', 'aria-label': 'Where did it go? Tap to save' }, lines.map((l) => {
-      const left = l.amount - (spent[l.id] || 0);
+      const left = catLeft[l.id] != null ? catLeft[l.id] : l.amount;
       let sub, cls = '';
       if (!cs) sub = '';
       else if (l.amount === 0) sub = 'no limit';
@@ -717,7 +1182,22 @@ function openAdd() {
         h('span', { class: 'n', text: l.name }), h('span', { class: 'l num', text: sub }));
       if (cs && l.amount > 0) { const m = h('span', { class: 'm' }, h('i')); m.firstChild.style.width = `${Math.min(100, Math.max(0, ((l.amount - left + p) / l.amount) * 100))}%`; b.append(m); }
       return b;
-    })), h('div', { class: 'hint', text: p ? 'Tap a bucket to save' : 'Type an amount, then tap where it went' }));
+    })));
+    // or from spare money / a jar: outside the month
+    if (started) {
+      const free = E.freeSpare(S);
+      const pots = [{ id: 'spare', name: 'Spare', have: free, sub: `${money(Math.max(0, free))} free` }, ...S.jars.map((j) => ({ id: j.id, name: j.name, have: j.have, jar: j, sub: `${money(j.have)} in jar` }))];
+      put(body, h('div', { class: 'add-lbl pots-lbl', text: 'Or from spare money' }), h('div', { class: 'grid6 pots' }, pots.map((pt) => {
+        let sub = pt.sub, cls = '';
+        const fr = Math.max(0, free);
+        if (p && pt.jar) { const over = Math.max(0, p - pt.jar.have); if (over > fr) { sub = `${money(over - fr)} short`; cls = ' warn'; } else if (over > 0) sub = `+${money(over)} from free spare`; }
+        else if (p && p > fr) { sub = `${money(p - fr)} more than free`; cls = ' warn'; }
+        if (st.confirmId === 'pot:' + pt.id) { sub = 'Tap again to save'; cls = ' confirm'; }
+        return h('button', { class: 'bk pot' + cls + (!p ? ' dim' : '') + (st.prefer === pt.id || st.prefer === 'pot:' + pt.id ? ' sugg' : ''), 'aria-disabled': p ? 'false' : 'true', onclick: () => tapPot(pt, p) },
+          h('span', { class: 'n', text: pt.name }), h('span', { class: 'l num', text: sub }));
+      })));
+    }
+    put(body, h('div', { class: 'hint', text: p ? 'Tap where it went to save' : 'Type an amount, then tap where it went' }));
 
     // keypad
     const press = (k) => {
@@ -738,6 +1218,25 @@ function openAdd() {
       if (big && st.confirmId !== l.id) { st.confirmId = l.id; clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { if (st.confirmId === l.id) { st.confirmId = null; api.refresh(); } }, 3000); api.refresh(); return; }
       save(l, amount);
     }
+    function tapPot(pt, amount) {
+      if (!amount) { const v = body.querySelector('.amount-display .v'); if (v) { v.classList.remove('nudge'); void v.offsetWidth; v.classList.add('nudge'); } return; }
+      const free = Math.max(0, E.freeSpare(S));
+      const short = (pt.jar ? Math.max(0, amount - pt.jar.have) : amount) > free;
+      const big = short || amount > E.toP(20000);
+      if (big && st.confirmId !== 'pot:' + pt.id) { st.confirmId = 'pot:' + pt.id; clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { if (st.confirmId === 'pot:' + pt.id) { st.confirmId = null; api.refresh(); } }, 3000); api.refresh(); return; }
+      savePot(pt, amount);
+    }
+    function savePot(pt, amount, extra = {}) {
+      if (st.busy) return;
+      st.busy = true; clearTimeout(confirmTimer);
+      const took = pt.jar ? Math.min(amount, pt.jar.have) : 0;
+      const entry = { id: E.uid(), date: st.date, amount, lineId: E.POT, pot: pt.id, note: String(extra.note != null ? extra.note : st.note).trim().slice(0, 60), src: extra.src || 'quick', ts: Date.now(), ...(took ? { jarTook: took } : {}), ...(pt.jar ? { jarName: pt.jar.name } : {}) };
+      api.close();
+      commit(() => {
+        S.entries.push(entry);
+        if (pt.jar) { const j = S.jars.find((x) => x.id === pt.id); if (j) { j.have -= took; if (j.have <= 0) S.jars = S.jars.filter((x) => x.id !== j.id); } } // a used-up jar closes itself
+      }, pt.jar ? `${money(amount)} EGP from the ${pt.jar.name} jar.` : `${money(amount)} EGP from spare money.`);
+    }
     function save(l, amount, extra = {}) {
       if (st.busy) return;
       st.busy = true; clearTimeout(confirmTimer);
@@ -752,8 +1251,6 @@ function openAdd() {
           const r = E.spendReaction(prev, S, entry, today());
           if (!r) return null;
           if (r.kind === 'bucket') S.meta.fx.buckets[r.key] = 1;
-          const prevLevel = S.meta.fx.overDay === today() ? S.meta.fx.overLevel || 0 : 0;
-          S.meta.fx.overDay = today(); S.meta.fx.overLevel = Math.max(prevLevel, r.level || 0);
           return r;
         },
       });
@@ -778,14 +1275,15 @@ function openAdd() {
         const guessL = E.guessLine(S, r.merchant);
         const started = E.planStarted(S, t);
         const key = started ? E.cycleKeyFor(S, t) : S.plan.startKey;
-        const ls = E.activeLines(S, key).filter((l) => l.kind === 'envelope' && (l.amount > 0 || l.id === 'other')).sort((a, b) => rankLine(a) - rankLine(b));
+        const ls = E.activeLines(S, key).filter((l) => l.kind === 'envelope' && (l.amount > 0 || (l.id === 'other' && !started))).sort((a, b) => rankLine(a) - rankLine(b));
         put(body, h('div', { class: 'found' },
           h('div', { class: 'r' }, h('span', { text: r.isCredit ? 'Money in' : 'Amount' }), h('span', { class: 'v num' + (r.isCredit ? ' pos' : ''), text: (r.isCredit ? '+' : '') + money(r.amount) })),
           r.merchant ? h('div', { class: 'r' }, h('span', { text: 'Where' }), h('span', { class: 'v', text: r.merchant })) : null),
           r.isCredit ? h('p', { class: 'why', style: { marginTop: '8px' }, text: 'This looks like money coming back to you. It will be saved as money back.' }) : null,
           h('div', { class: 'add-lbl', style: { textAlign: 'center', marginTop: '16px' }, text: r.isCredit ? 'Back to which bucket?' : 'Where did it go?' }),
           h('div', { class: 'grid6' }, ls.map((l) => h('button', { class: 'bk' + (guessL === l.id ? ' sugg' : ''), onclick: () => save(l, r.amount, { note: r.merchant, src: 'sms', refund: r.isCredit }) },
-            h('span', { class: 'n', text: l.name }), h('span', { class: 'l', text: guessL === l.id ? 'usual for this place' : '' })))));
+            h('span', { class: 'n', text: l.name }), h('span', { class: 'l', text: guessL === l.id ? 'usual for this place' : '' }))),
+            started && !r.isCredit ? h('button', { class: 'bk pot', onclick: () => savePot({ id: 'spare', name: 'Spare money' }, r.amount, { note: r.merchant, src: 'sms' }) }, h('span', { class: 'n', text: 'Spare' }), h('span', { class: 'l', text: `${money(Math.max(0, E.freeSpare(S)))} free` })) : null));
       }
       put(body, h('button', { class: 'btn quiet wide', style: { marginTop: '10px' }, text: 'Back to keypad', onclick: () => { st.mode = 'pad'; api.refresh(); } }));
       if (!st.smsText) setTimeout(() => ta.focus(), 250);
@@ -800,8 +1298,9 @@ function openEntry(entry) {
   openSheet('Entry', (body, api) => {
     const e = find();
     if (!e) { api.close(); return; }
-    const l = E.lineById(S, e.lineId);
-    api.setTitle(`${l ? l.name : 'Other'}${e.note ? ' · ' + e.note : ''}`);
+    const l = e.pot ? null : E.lineById(S, e.lineId);
+    const where = e.pot ? potName(e) : l ? l.name : 'Other';
+    api.setTitle(`${where}${e.note ? ' · ' + e.note : ''}`);
     const refund = e.amount < 0;
     const update = (patch, msg) => commit(() => { const x = S.entries.find((y) => y.id === e.id); if (x) Object.assign(x, patch); }, msg);
     const row = (label, value, fn, cls = '') => h('button', { class: 'row ' + cls, onclick: fn }, h('div', { class: 'main' }, h('div', { class: 'name', text: label })), value != null ? h('div', { class: 'tag', text: value }) : null, h('span', { class: 'chev', 'aria-hidden': 'true', text: '›' }));
@@ -813,26 +1312,32 @@ function openEntry(entry) {
       h('div', { class: 'amount-display' }, h('div', { class: 'v num' + (refund ? ' refund' : ''), text: (refund ? '+' : '') + money(Math.abs(e.amount)) }), h('div', { class: 'c', text: refund ? 'EGP BACK' : 'EGP' })),
       h('div', { class: 'list', style: { marginTop: '16px' } },
         row('Change amount', null, () => amountSheet({ title: 'Change amount', label: refund ? 'Money back' : 'Amount', initial: Math.abs(e.amount), confirm: 'Save' }, (p) => { update({ amount: refund ? -p : p }, 'Amount changed.'); })),
-        row('Change bucket', l ? l.name : 'Other', () => pickBucket(e)),
+        row('Change bucket', where, () => pickBucket(e)),
         dayRow,
         row(e.note ? 'Edit note' : 'Add a note', e.note || null, () => noteSheet(e)),
-        !refund ? row('Got money back', null, () => amountSheet({ title: 'Got money back', label: 'How much came back?', initial: e.amount, hint: `It goes back into ${l ? l.name : 'Other'}.`, confirm: 'Add money back' }, (p) => {
+        !refund && !e.pot ? row('Got money back', null, () => amountSheet({ title: 'Got money back', label: 'How much came back?', initial: e.amount, hint: `It goes back into ${l ? l.name : 'Other'}.`, confirm: 'Add money back' }, (p) => {
           commit(() => { S.entries.push({ id: E.uid(), date: today(), amount: -Math.min(p, e.amount), lineId: e.lineId, note: `${e.note || (l ? l.name : 'Other')} refund`.slice(0, 60), src: 'quick', ts: Date.now() }); }, `${money(Math.min(p, e.amount))} EGP back to ${l ? l.name : 'Other'}.`);
         }), 'pos-row') : null,
         h('button', { class: 'row danger-row', onclick: () => {
           if (!confirmDelete) { confirmDelete = true; api.refresh(); return; }
-          api.close(); commit(() => { S.entries = S.entries.filter((x) => x.id !== e.id); }, 'Deleted.');
+          api.close(); commit(() => { dropEntry(e.id); }, 'Deleted.');
         } }, h('div', { class: 'main' }, h('div', { class: 'name', text: confirmDelete ? 'Tap again to delete' : 'Delete' })))));
   });
 }
 function pickBucket(e) {
   openSheet('Change bucket', (body, api) => {
     const key = E.planStarted(S, e.date) ? E.cycleKeyFor(S, e.date) : S.plan.startKey;
-    const ls = E.activeLines(S, key).filter((l) => l.kind === 'envelope' && (l.amount > 0 || l.id === 'other')).sort((a, b) => rankLine(a) - rankLine(b));
-    put(body, h('div', { class: 'grid6' }, ls.map((l) => h('button', { class: 'bk' + (l.id === e.lineId ? ' press' : ''), onclick: () => {
+    const ls = E.activeLines(S, key).filter((l) => l.kind === 'envelope' && (l.amount > 0 || l.id === 'other' || l.id === e.lineId)).sort((a, b) => rankLine(a) - rankLine(b));
+    // moving out of a jar gives the jar's part back
+    const unjar = (x) => { if (x.jarTook) { const j = S.jars.find((y) => y.id === x.pot); if (j) j.have = Math.min(j.goal, j.have + x.jarTook); } delete x.jarTook; delete x.jarName; };
+    put(body, h('div', { class: 'grid6' }, ls.map((l) => h('button', { class: 'bk' + (!e.pot && l.id === e.lineId ? ' press' : ''), onclick: () => {
       api.close();
-      commit(() => { const x = S.entries.find((y) => y.id === e.id); if (x) x.lineId = l.id; const mk = E.merchantKey(e.note); if (mk) S.merchants[mk] = l.id; }, `Moved to ${l.name}.`);
-    } }, h('span', { class: 'n', text: l.name }), h('span', { class: 'l', text: l.id === e.lineId ? 'current' : '' })))));
+      commit(() => { const x = S.entries.find((y) => y.id === e.id); if (x) { unjar(x); delete x.pot; x.lineId = l.id; } const mk = E.merchantKey(e.note); if (mk) S.merchants[mk] = l.id; }, `Moved to ${l.name}.`);
+    } }, h('span', { class: 'n', text: l.name }), h('span', { class: 'l', text: !e.pot && l.id === e.lineId ? 'current' : '' }))),
+    E.planStarted(S, e.date) ? h('button', { class: 'bk pot' + (e.pot === 'spare' ? ' press' : ''), onclick: () => {
+      api.close();
+      commit(() => { const x = S.entries.find((y) => y.id === e.id); if (x) { unjar(x); x.pot = 'spare'; x.lineId = E.POT; } }, 'Moved to spare money.');
+    } }, h('span', { class: 'n', text: 'Spare money' }), h('span', { class: 'l', text: e.pot === 'spare' ? 'current' : 'outside the month' })) : null));
   });
 }
 function noteSheet(e) {
@@ -1083,7 +1588,8 @@ function logItems() {
   const items = [];
   for (const e of S.entries) {
     const l = E.lineById(S, e.lineId);
-    items.push({ kind: 'spend', id: e.id, date: e.date, ts: e.ts, amount: e.amount, title: e.note || (l ? l.name : 'Other'), sub: (l ? l.name : 'Other') + (e.src === 'sms' ? ' · from SMS' : ''), lineId: e.lineId, ref: e });
+    const where = e.pot ? potName(e) : l ? l.name : 'Other';
+    items.push({ kind: 'spend', id: e.id, date: e.date, ts: e.ts, amount: e.amount, title: e.note || where, sub: (e.pot ? `From ${e.pot === 'spare' ? 'spare money' : `the ${where} jar`}` : where) + (e.src === 'sms' ? ' · from SMS' : ''), lineId: e.lineId, pot: e.pot || null, ref: e });
   }
   for (const [key, m] of Object.entries(S.bills)) for (const [lid, rec] of Object.entries(m)) {
     const l = E.lineById(S, lid);
@@ -1093,11 +1599,22 @@ function logItems() {
   for (const p of S.debtPays) { const g = p.group || p.id; (groups[g] ||= []).push(p); }
   for (const [g, ps] of Object.entries(groups)) {
     const names = ps.map((p) => (S.plan.debts.find((d) => d.id === p.debtId) || {}).name || 'debt').join(' & ');
-    const from = ps[0].from === 'savings' ? 'from savings' : ps[0].from === 'extra' ? 'leftover money' : 'this cycle';
+    const from = ps[0].from === 'savings' ? 'from spare money' : ps[0].from === 'extra' ? 'leftover money' : 'this cycle';
     items.push({ kind: 'debt', id: g, date: ps[0].date, ts: ps[0].ts, amount: ps.reduce((a, p) => a + p.amount, 0), title: `Paid ${E.lcName(names)}`, sub: `Toward your debt · ${from}`, group: g });
   }
-  for (const s of S.savingsLog) items.push({ kind: 'save', id: s.id, date: s.date, ts: s.ts, amount: s.amount, title: s.amount >= 0 ? 'Into savings' : 'Out of savings', sub: s.note || 'Savings' });
+  for (const s of S.savingsLog) {
+    const title = s.src === 'move' ? `${nameIn(s.lineId)} to spare` : s.src === 'income' ? (s.amount >= 0 ? 'Salary above plan' : 'Salary below plan')
+      : s.src === 'sweep' ? 'Left from last month' : s.amount >= 0 ? 'Added to spare' : 'Taken from spare';
+    items.push({ kind: 'save', id: s.id, date: s.date, ts: s.ts, amount: s.amount, title, sub: s.note || 'Spare money' });
+  }
   return items.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1) : b.ts - a.ts));
+}
+function potName(e) { if (e.pot === 'spare') return 'Spare money'; const j = S.jars.find((x) => x.id === e.pot); return j ? j.name : e.jarName || 'Jar'; }
+// Deleting a spend that came out of a jar puts the jar's part back, if the jar still exists.
+function dropEntry(id) {
+  const e = S.entries.find((x) => x.id === id);
+  if (e && e.jarTook) { const j = S.jars.find((x) => x.id === e.pot); if (j) j.have = Math.min(j.goal, j.have + e.jarTook); }
+  S.entries = S.entries.filter((x) => x.id !== id);
 }
 function logScreen() {
   const scr = h('main', { class: 'screen' });
@@ -1107,7 +1624,7 @@ function logScreen() {
   search.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(() => { ui.logQuery = search.value; const list = scr.querySelector('#loglist'); list.replaceWith(buildList()); }, 120); });
   const used = new Set(S.entries.map((e) => e.lineId));
   const rank = (l) => (l.id === 'other' ? 2 : l.group === 'lifestyle' ? 0 : 1);
-  const filters = [['all', 'All'], ...S.plan.lines.filter((l) => l.kind === 'envelope' && (l.amount > 0 || used.has(l.id))).sort((a, b) => rank(a) - rank(b)).map((l) => [l.id, l.name]), ['payments', 'Payments']];
+  const filters = [['all', 'All'], ...S.plan.lines.filter((l) => l.kind === 'envelope' && (l.amount > 0 || used.has(l.id))).sort((a, b) => rank(a) - rank(b)).map((l) => [l.id, l.name]), ['spare', 'Spare'], ['payments', 'Payments']];
   if (!filters.some((f) => f[0] === ui.logFilter)) ui.logFilter = 'all';
   const chips = h('div', { class: 'chips', role: 'tablist' }, filters.map(([id, n]) => h('button', { class: 'chip' + (ui.logFilter === id ? ' on' : ''), role: 'tab', 'aria-selected': ui.logFilter === id ? 'true' : 'false', text: n, onclick: () => { ui.logFilter = id; ui.logLimit = 120; render(); } })));
   put(scr, search, chips);
@@ -1115,6 +1632,7 @@ function logScreen() {
   function buildList() {
     let items = logItems();
     if (ui.logFilter === 'payments') items = items.filter((i) => i.kind !== 'spend');
+    else if (ui.logFilter === 'spare') items = items.filter((i) => (i.kind === 'spend' && i.pot) || i.kind === 'save');
     else if (ui.logFilter !== 'all') items = items.filter((i) => i.kind === 'spend' && i.lineId === ui.logFilter);
     const q = ui.logQuery.trim().toLowerCase();
     if (q) items = items.filter((i) => `${i.title} ${i.sub} ${money(i.amount)} ${E.fromP(i.amount)}`.toLowerCase().includes(q));
@@ -1148,7 +1666,7 @@ function logScreen() {
 }
 function removeLogItem(i) {
   commit(() => {
-    if (i.kind === 'spend') S.entries = S.entries.filter((e) => e.id !== i.id);
+    if (i.kind === 'spend') dropEntry(i.id);
     else if (i.kind === 'bill') { if (S.bills[i.key]) { delete S.bills[i.key][i.lineId]; if (!Object.keys(S.bills[i.key]).length) delete S.bills[i.key]; } }
     else if (i.kind === 'debt') {
       const ps = S.debtPays.filter((p) => (p.group || p.id) === i.group);
@@ -1159,7 +1677,7 @@ function removeLogItem(i) {
 }
 function openLogItem(i) {
   if (i.kind === 'spend') return openEntry(i.ref);
-  const text = i.kind === 'bill' ? `This marks ${i.title} as not paid for that cycle.` : i.kind === 'debt' ? 'This removes the payment. Your debt balance goes back up by the same amount.' : 'This removes the savings entry.';
+  const text = i.kind === 'bill' ? `This marks ${i.title} as not paid for that cycle.` : i.kind === 'debt' ? 'This removes the payment. Your debt balance goes back up by the same amount.' : 'This removes it from your spare money.';
   confirmSheet(`${i.title} · ${money(Math.abs(i.amount))} EGP`, `${E.longDate(i.date)}. ${text}`, 'Undo this payment', () => removeLogItem(i), { danger: true });
 }
 // Swipe left on a row to reveal Delete. A tap elsewhere or a swipe back closes it.
@@ -1194,12 +1712,9 @@ function openMenu() {
     const t = today();
     const item = (label, sub, fn, cls = '') => h('button', { class: 'row ' + cls, onclick: () => { api.close(); fn(); } }, h('div', { class: 'main' }, h('div', { class: 'name', text: label }), sub ? h('div', { class: 'meta', text: sub }) : null));
     const group = (title, items) => { const its = items.filter(Boolean); return its.length ? [h('h2', { class: 'sec', text: title }), h('div', { class: 'list' }, its)] : []; };
-    const plan = [item('Edit plan', 'Income, bills, buckets, debts', openEditor)];
-    if (canSetPaidOn(t)) {
-      const started = E.planStarted(S, t), c = started ? E.cycleInfo(S, t) : null;
-      const moved = started && S.cycleStarts[c.key];
-      plan.push(item('When I got paid', moved ? `This month started ${E.shortDate(c.start)}, when your salary came` : 'Start your month on the day your salary came', openPaidOn));
-    }
+    const plan = [item('Edit plan', 'Income, bills, categories, debts', openEditor)];
+    if (canSetPaidOn(t)) plan.push(item('I got paid', 'Start your month on the day your salary came', openIncome));
+    plan.push(item('Use a setup link', 'Load a new plan. What you’ve logged stays', openPasteLink));
     plan.push(item('Playful reactions', S.meta.reactions ? 'On — tap to turn off' : 'Off — tap to turn on', () => commit(() => { S.meta.reactions = !S.meta.reactions; }, S.meta.reactions ? 'Reactions off.' : 'Reactions on. Yalla.', { undo: false })));
     plan.push(item('Setup tips', 'Evening reminder · Home Screen', openSetupTips));
     const snap = readSnapshot();

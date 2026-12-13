@@ -131,7 +131,12 @@ export function applyPaidOn(state, res) {
 
 /* ---------------- plan structure ---------------- */
 export const isActive = (line, key) => (!line.from || key >= line.from) && (!line.until || key <= line.until);
-export const activeLines = (state, key) => state.plan.lines.filter((l) => isActive(l, key));
+// "This month only" amounts (overrides) replace a line's usual amount for that one cycle.
+export const activeLines = (state, key) => {
+  const ov = (state.overrides && state.overrides[key]) || {};
+  return state.plan.lines.filter((l) => isActive(l, key)).map((l) => (ov[l.id] != null ? { ...l, amount: ov[l.id], usual: l.amount } : l));
+};
+export const lineIn = (state, key, id) => activeLines(state, key).find((l) => l.id === id) || lineById(state, id);
 export const lineById = (state, id) => state.plan.lines.find((l) => l.id === id);
 
 export function budgetFor(state, key) {
@@ -148,6 +153,7 @@ export function budgetFor(state, key) {
 
 // Lifestyle = flexible buckets. Unknown/deleted lines count as lifestyle so spending never vanishes.
 export function isLifestyleEntry(state, e) {
+  if (e.pot) return false; // paid from spare money or a jar: outside the month
   const l = lineById(state, e.lineId);
   return !l || l.group === 'lifestyle';
 }
@@ -163,7 +169,8 @@ export function savingsBalance(state) {
   const s = state.plan.savings;
   const moves = state.savingsLog.filter((x) => x.ts > s.asOf).reduce((a, x) => a + x.amount, 0);
   const debtFromSavings = state.debtPays.filter((p) => p.from === 'savings' && p.ts > s.asOf).reduce((a, p) => a + p.amount, 0);
-  return s.balance + moves - debtFromSavings;
+  const potSpent = state.entries.filter((e) => e.pot && e.ts > s.asOf).reduce((a, e) => a + e.amount, 0);
+  return s.balance + moves - debtFromSavings - potSpent;
 }
 export const debtsOrdered = (state) => [...state.plan.debts].sort((a, b) => a.order - b.order);
 export const totalDebt = (state) => state.plan.debts.reduce((a, d) => a + debtBalance(state, d), 0);
@@ -183,6 +190,57 @@ export function splitAcrossDebts(state, amount, preferId = null) {
     left -= pay;
   }
   return { parts: out, leftover: left };
+}
+
+/* ---------------- 2.0: the month, spare money and jars ----------------
+   Spare money = the savings balance. Money moves in (leftovers, salary above plan, "move to spare",
+   additions) and out (spends from spare or a jar, debt payments). Jars earmark part of it. */
+export const POT = '_pot'; // lineId of a spend paid from spare money or a jar
+export const MAX_JARS = 5;
+export const inJars = (state) => (state.jars || []).reduce((a, j) => a + Math.max(0, j.have), 0);
+export const freeSpare = (state) => savingsBalance(state) - inJars(state) - totalDebt(state);
+export function movedFor(state, key, lineId) {
+  return state.savingsLog.filter((x) => x.src === 'move' && x.key === key && x.lineId === lineId).reduce((a, x) => a + x.amount, 0);
+}
+// Every spending category this cycle: plan, spent, moved to spare, left, and how it's pacing.
+export function categories(state, key, upTo) {
+  const out = [];
+  for (const l of activeLines(state, key)) {
+    if (l.kind !== 'envelope') continue;
+    const spent = lineSpent(state, l, key, upTo);
+    if (l.id === 'other' && spent === 0) continue;
+    if (l.amount === 0 && spent === 0 && l.id !== 'other') continue;
+    const moved = movedFor(state, key, l.id);
+    out.push({ line: l, plan: l.amount, spent, moved, left: l.amount - spent - moved });
+  }
+  return out;
+}
+export const monthLeft = (state, key, upTo) => categories(state, key, upTo).reduce((a, c) => a + c.left, 0);
+export const planTotal = (state, key) => activeLines(state, key).reduce((a, l) => a + l.amount, 0);
+// How a category is doing against an even pace through the month.
+export function paceOf(cat, daysLeft, length) {
+  if (cat.left < 0) return 'over';
+  if (cat.plan <= 0) return 'none';
+  const lp = cat.left / cat.plan, dp = daysLeft / length;
+  return lp >= dp + 0.08 ? 'ahead' : lp >= dp - 0.08 ? 'onpace' : 'slow';
+}
+// Bills this cycle, with what's paid and, for bills that end, how many payments come after this one.
+export function billTickets(state, key) {
+  return billsForCycle(state, key).map((b) => {
+    const more = b.line.until ? Math.max(0, keyDiff(key, b.line.until)) : null;
+    return { ...b, more, endsOn: b.line.until ? billDue(state, b.line, b.line.until) : null };
+  });
+}
+// What was left at the end of a cycle (all spending categories), as Margin counted it.
+export function cycleLeftover(state, key) {
+  return monthLeft(state, key, cycleEnd(state, key));
+}
+// Is the payday flow due for the cycle that contains `today`?
+export function paydayDue(state, today) {
+  if (!planStarted(state, today)) return null;
+  const c = cycleInfo(state, today);
+  if (state.paydays[c.key] || c.dayIndex > 10) return null;
+  return c.key;
 }
 
 /* ---------------- spending within a cycle ---------------- */
@@ -401,22 +459,19 @@ export function tracking(state, iso) {
   return !!(state.warmup && iso >= state.warmup.setOn);
 }
 // Which reaction a just-saved spend should cause, comparing state before and after. At most one.
+// Yalahweeey: a category goes over its plan. E5th: one spend takes more than half of what was left.
 export function spendReaction(before, after, entry, today) {
-  if (!entry || entry.date !== today || entry.amount <= 0) return null;
-  if (!tracking(after, today)) return null;
-  const line = lineById(after, entry.lineId);
-  if (!line || line.group !== 'lifestyle') return null;
-  const fx = after.meta.fx;
-  const live = planStarted(after, today);
-  const key = live ? cycleKeyFor(after, today) : null;
-  if (live && line.id !== 'other' && line.amount > 0) {
-    const was = line.amount - lineSpent(before, line, key);
-    const now = line.amount - lineSpent(after, line, key);
-    if (was >= 0 && now < 0 && !fx.buckets[`${key}:${line.id}`]) return { kind: 'bucket', key: `${key}:${line.id}`, line, over: -now, level: overLevel(safeToSpend(after, today).leftToday) };
-  }
-  // E5th: every flexible spend that leaves today's share below zero — including when already over.
-  const a = safeToSpend(after, today);
-  if (a.leftToday < 0) return { kind: 'over', level: overLevel(a.leftToday), over: -a.leftToday, tomorrow: safeToSpend(after, addDays(today, 1)).daily };
+  if (!entry || entry.amount <= 0 || entry.pot) return null;
+  if (!planStarted(after, entry.date)) return null;
+  const key = cycleKeyFor(after, entry.date);
+  if (key !== cycleKeyFor(after, today)) return null;
+  const find = (st) => categories(st, key).find((c) => c.line.id === entry.lineId);
+  const b = find(before), a = find(after);
+  if (!a || a.line.id === 'other' || a.plan <= 0) return null;
+  const was = b ? b.left : a.plan;
+  const flag = `${key}:${a.line.id}`;
+  if (was >= 0 && a.left < 0 && !after.meta.fx.buckets[flag]) return { kind: 'bucket', key: flag, line: a.line, over: -a.left };
+  if (was > 0 && a.left >= 0 && entry.amount > was / 2) return { kind: 'big', line: a.line, left: a.left };
   return null;
 }
 // Debts that went from owing to cleared between two states.
@@ -431,14 +486,6 @@ export function openReactions(state, today) {
   const out = [];
   if (!state.plan) return out;
   const fx = state.meta.fx;
-  const c = planStarted(state, today) ? cycleInfo(state, today) : null;
-  const pk = c ? prevKey(c.key) : null;
-  if (c && pk >= state.plan.startKey && c.dayIndex <= 10 && !fx.cycles[pk]) {
-    const ps = cycleStart(state, pk), pe = cycleEnd(state, pk);
-    const flexEntries = entriesBetween(state, ps, pe).filter((e) => isLifestyleEntry(state, e));
-    const left = budgetFor(state, pk).lifestyle - flexEntries.reduce((a, e) => a + e.amount, 0) - fixedOverage(state, pk, pe);
-    if (flexEntries.length >= 3 && left >= 0) out.push({ kind: 'cycle', key: pk, left });
-  }
   const y = addDays(today, -1);
   if (fx.lastSeen === y && tracking(state, y) && !fx.nospend[y] && flexSpentOn(state, y) === 0) out.push({ kind: 'nospend', date: y, when: 'yesterday' });
   return out;
@@ -577,6 +624,7 @@ export function emptyState() {
     plan: null,
     entries: [], bills: {}, debtPays: [], savingsLog: [],
     checkins: {}, merchants: {}, cycleStarts: {}, warmup: null, sweeps: {}, sweepEdits: {},
+    overrides: {}, jars: [], paydays: {},
     meta: { created: Date.now(), lastBackup: null, setupId: null, reactions: true, paidAsk: null, fx: { overDay: null, overLevel: 0, lastSeen: null, buckets: {}, nospend: {}, debts: {}, cycles: {} } },
   };
 }
@@ -646,10 +694,20 @@ export function validateState(s) {
   const out = emptyState();
   out.plan = s.plan ? normalisePlan(s.plan) : null;
   const lineIds = new Set(out.plan ? out.plan.lines.map((l) => l.id) : []);
-  out.entries = (Array.isArray(s.entries) ? s.entries : []).filter((e) => e && isValidISO(e.date) && Number.isInteger(e.amount) && Math.abs(e.amount) < 1e12).map((e) => ({
-    id: str(e.id, 24) || uid(), date: e.date, amount: e.amount, lineId: lineIds.has(e.lineId) ? e.lineId : 'other',
-    note: str(e.note, 60), src: ['quick', 'sms', 'checkin'].includes(e.src) ? e.src : 'quick', ts: int(e.ts) ?? Date.now(),
+  out.jars = (Array.isArray(s.jars) ? s.jars : []).filter((j) => j && str(j.name, 30) && Number.isInteger(j.goal) && j.goal > 0 && j.goal <= 1e12).slice(0, 8).map((j) => ({
+    id: str(j.id, 24) || uid(), name: str(j.name, 30), goal: j.goal, have: Number.isInteger(j.have) ? Math.max(0, Math.min(j.have, 1e12)) : 0,
+    month: isValidKey(j.month) ? j.month : null, ts: int(j.ts) ?? Date.now(),
   }));
+  const jarIds = new Set(out.jars.map((j) => j.id));
+  out.entries = (Array.isArray(s.entries) ? s.entries : []).filter((e) => e && isValidISO(e.date) && Number.isInteger(e.amount) && Math.abs(e.amount) < 1e12).map((e) => {
+    const pot = e.pot === 'spare' || (typeof e.pot === 'string' && e.pot.length <= 24 && e.pot) ? (jarIds.has(e.pot) ? e.pot : 'spare') : null;
+    const x = {
+      id: str(e.id, 24) || uid(), date: e.date, amount: e.amount, lineId: pot ? POT : lineIds.has(e.lineId) ? e.lineId : 'other',
+      note: str(e.note, 60), src: ['quick', 'sms', 'checkin'].includes(e.src) ? e.src : 'quick', ts: int(e.ts) ?? Date.now(),
+    };
+    if (pot) { x.pot = pot; if (Number.isInteger(e.jarTook) && e.jarTook > 0) x.jarTook = e.jarTook; if (str(e.jarName, 30)) x.jarName = str(e.jarName, 30); }
+    return x;
+  });
   out.bills = {};
   if (s.bills && typeof s.bills === 'object') for (const [k, v] of Object.entries(s.bills)) {
     if (!isValidKey(k) || !v || typeof v !== 'object') continue;
@@ -661,8 +719,16 @@ export function validateState(s) {
     id: str(p.id, 24) || uid(), debtId: p.debtId, amount: p.amount, date: p.date, from: ['savings', 'cycle', 'extra'].includes(p.from) ? p.from : 'cycle', taskId: str(p.taskId, 24) || null, group: str(p.group, 24) || null, ts: int(p.ts) ?? Date.now(),
   }));
   out.savingsLog = (Array.isArray(s.savingsLog) ? s.savingsLog : []).filter((x) => x && isValidISO(x.date) && Number.isInteger(x.amount)).map((x) => ({
-    id: str(x.id, 24) || uid(), amount: x.amount, date: x.date, src: ['cycle', 'manual', 'sweep'].includes(x.src) ? x.src : 'manual', note: str(x.note, 60), ts: int(x.ts) ?? Date.now(),
+    id: str(x.id, 24) || uid(), amount: x.amount, date: x.date, src: ['cycle', 'manual', 'sweep', 'move', 'income'].includes(x.src) ? x.src : 'manual', note: str(x.note, 60), ts: int(x.ts) ?? Date.now(),
+    ...(isValidKey(x.key) ? { key: x.key } : {}), ...(x.src === 'move' && lineIds.has(x.lineId) ? { lineId: x.lineId } : {}),
   }));
+  out.overrides = {};
+  if (s.overrides && typeof s.overrides === 'object') for (const [k, m] of Object.entries(s.overrides)) {
+    if (!isValidKey(k) || !m || typeof m !== 'object') continue;
+    for (const [lid, v] of Object.entries(m)) if (lineIds.has(lid) && Number.isInteger(v) && v >= 0 && v <= 1e12) (out.overrides[k] ||= {})[lid] = v;
+  }
+  out.paydays = {};
+  if (s.paydays && typeof s.paydays === 'object') for (const [k, v] of Object.entries(s.paydays)) if (isValidKey(k) && v && Number.isInteger(v.amount) && v.amount >= 0 && isValidISO(v.date)) out.paydays[k] = { amount: v.amount, date: v.date, ts: int(v.ts) ?? 0 };
   out.checkins = {};
   if (s.checkins && typeof s.checkins === 'object') for (const k of Object.keys(s.checkins)) if (isValidISO(k)) out.checkins[k] = 'none';
   out.merchants = {};
