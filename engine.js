@@ -719,7 +719,7 @@ export function validateState(s) {
     id: str(p.id, 24) || uid(), debtId: p.debtId, amount: p.amount, date: p.date, from: ['savings', 'cycle', 'extra'].includes(p.from) ? p.from : 'cycle', taskId: str(p.taskId, 24) || null, group: str(p.group, 24) || null, ts: int(p.ts) ?? Date.now(),
   }));
   out.savingsLog = (Array.isArray(s.savingsLog) ? s.savingsLog : []).filter((x) => x && isValidISO(x.date) && Number.isInteger(x.amount)).map((x) => ({
-    id: str(x.id, 24) || uid(), amount: x.amount, date: x.date, src: ['cycle', 'manual', 'sweep', 'move', 'income'].includes(x.src) ? x.src : 'manual', note: str(x.note, 60), ts: int(x.ts) ?? Date.now(),
+    id: str(x.id, 24) || uid(), amount: x.amount, date: x.date, src: ['cycle', 'manual', 'sweep', 'move', 'income', 'fix'].includes(x.src) ? x.src : 'manual', note: str(x.note, 60), ts: int(x.ts) ?? Date.now(),
     ...(isValidKey(x.key) ? { key: x.key } : {}), ...(x.src === 'move' && lineIds.has(x.lineId) ? { lineId: x.lineId } : {}),
   }));
   out.overrides = {};
